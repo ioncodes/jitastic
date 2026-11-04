@@ -60,7 +60,7 @@ fn main() {
         .allocate(machine, &x64::ALLOCATABLE_REGISTERS, &mut allocation)
         .expect("cannot allocate hello_world registers");
 
-    let code = x64::assemble(machine, &allocation, x64::CallingConvention::native())
+    let code = x64::assemble(machine, &allocation, x64::CallingConvention::native(), None)
         .expect("cannot assemble hello_world");
 
     println!(

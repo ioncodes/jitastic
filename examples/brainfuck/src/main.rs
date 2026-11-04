@@ -1,7 +1,7 @@
 mod frontend;
 
 use frontend::{BrainfuckFrontend, Context, TAPE_SIZE};
-use jit_gir::{BlockBuilder, Frontend, MemoryRegion};
+use jit_gir::{BlockBuilder, Frontend, MemoryAccess, MemoryAccessCallbacks, MemoryRegion};
 
 const DEFAULT_PROGRAM: &[u8] = b"
 >++++++++[<+++++++++>-]<.>++++[<+++++++>-]<+.+++++++..+++.>>++++++[<+++++++>-]<+
@@ -56,11 +56,12 @@ fn main() {
     eprintln!("{}", frontend.host_functions());
 
     let mut tape = vec![0u8; TAPE_SIZE as usize];
-    let callbacks = x64::MemoryCallbacks {
-        user: tape.as_mut_ptr(),
-        load: load_tape,
-        store: store_tape,
-    };
+    let access = MemoryAccess::Callbacks(MemoryAccessCallbacks {
+        user_context: tape.as_mut_ptr(),
+        read: load_tape,
+        write: store_tape,
+    });
+    let MemoryAccess::Callbacks(callbacks) = &access;
 
     let end = program.len() as u64;
     let mut context = Context::default();
@@ -83,8 +84,13 @@ fn main() {
                 .allocate(machine, &x64::ALLOCATABLE_REGISTERS, &mut allocation)
                 .expect("cannot allocate brainfuck registers");
 
-            let code = x64::assemble(machine, &allocation, x64::CallingConvention::native())
-                .expect("cannot assemble brainfuck block");
+            let code = x64::assemble(
+                machine,
+                &allocation,
+                x64::CallingConvention::native(),
+                Some(&access),
+            )
+            .expect("cannot assemble brainfuck block");
 
             eprintln!(
                 "x64 func {} {{\n{}}}",
@@ -96,7 +102,7 @@ fn main() {
             unsafe { std::mem::transmute::<*const u8, x64::EntryPoint>(entry) }
         });
 
-        unsafe { entry((&raw mut context).cast(), &callbacks) };
+        unsafe { entry((&raw mut context).cast(), callbacks) };
     }
 
     let compiled = cache.iter().flatten().count();
