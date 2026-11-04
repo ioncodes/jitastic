@@ -86,8 +86,10 @@ impl std::error::Error for AllocationError {}
 pub struct LocalAllocator {
     operands: Vec<Operand>,
     ranges: Vec<Range<usize>>,
-    defined: Vec<bool>,
+    definitions: Vec<Option<usize>>,
     last_use: Vec<Option<usize>>,
+    crossing: Vec<RegisterSet>,
+    clobbering: Vec<(usize, RegisterSet)>,
     available: Vec<PhysicalRegister>,
     owners: Vec<Option<VirtualRegister>>,
     locations: Vec<Option<usize>>,
@@ -143,10 +145,11 @@ impl LocalAllocator {
 
         self.operands.clear();
         self.ranges.clear();
-        self.defined.clear();
-        self.defined.resize(function.registers.len(), false);
+        self.definitions.clear();
+        self.definitions.resize(function.registers.len(), None);
         self.last_use.clear();
         self.last_use.resize(function.registers.len(), None);
+        self.clobbering.clear();
 
         for (index, instruction) in function.instructions.iter().enumerate() {
             self.current = Some(index);
@@ -183,7 +186,7 @@ impl LocalAllocator {
                 }
 
                 if operand.is_use() {
-                    if seen_definition || !self.defined[register.index()] {
+                    if seen_definition || self.definitions[register.index()].is_none() {
                         return Err(self.error(format!(
                             "{register} must be defined before use, and uses must precede definitions"
                         )));
@@ -193,7 +196,7 @@ impl LocalAllocator {
                 } else {
                     seen_definition = true;
 
-                    if self.defined[register.index()] {
+                    if self.definitions[register.index()].is_some() {
                         return Err(self.error(format!("{register} has multiple definitions")));
                     }
 
@@ -213,11 +216,49 @@ impl LocalAllocator {
                         }
                     }
 
-                    self.defined[register.index()] = true;
+                    self.definitions[register.index()] = Some(index);
                 }
             }
 
             self.ranges.push(start..end);
+
+            let clobbers = instruction.clobbers();
+
+            if !clobbers.is_empty() {
+                self.clobbering.push((index, clobbers));
+            }
+        }
+
+        self.crossing.clear();
+        self.crossing
+            .resize(function.registers.len(), RegisterSet::empty());
+
+        for register in 0..function.registers.len() {
+            let (Some(definition), Some(last)) =
+                (self.definitions[register], self.last_use[register])
+            else {
+                continue;
+            };
+
+            let first = self
+                .clobbering
+                .partition_point(|&(index, _)| index <= definition);
+            let end = self.clobbering.partition_point(|&(index, _)| index < last);
+
+            for &(_, clobbers) in &self.clobbering[first..end] {
+                self.crossing[register] |= clobbers;
+            }
+        }
+
+        for range in self.ranges.iter().rev() {
+            for position in range.clone() {
+                if let Operand::Reuse { register, input } = self.operands[position] {
+                    let source = self.operands[range.start + input].register();
+                    let crossing = self.crossing[register.index()];
+
+                    self.crossing[source.index()] |= crossing;
+                }
+            }
         }
 
         self.owners.clear();
@@ -299,11 +340,16 @@ impl LocalAllocator {
         Ok(())
     }
 
-    fn choose(&self, class: RegisterClass, protect_inputs: bool) -> Result<usize, AllocationError> {
+    fn choose(
+        &self,
+        class: RegisterClass,
+        protect_inputs: bool,
+        avoid: RegisterSet,
+    ) -> Result<usize, AllocationError> {
         let mut best = None;
-        let mut best_last_use = 0;
+        let mut best_key = (false, false, 0);
 
-        for (position, physical) in self.available.iter().enumerate() {
+        for (position, &physical) in self.available.iter().enumerate() {
             if physical.class() != class || self.outputs[position] {
                 continue;
             }
@@ -312,14 +358,16 @@ impl LocalAllocator {
                 continue;
             }
 
-            let last_use = match self.owners[position] {
-                None => usize::MAX,
-                Some(register) => self.last_use[register.index()].unwrap_or(0),
+            let (free, last_use) = match self.owners[position] {
+                None => (true, usize::MAX),
+                Some(register) => (false, self.last_use[register.index()].unwrap_or(0)),
             };
 
-            if best.is_none() || last_use >= best_last_use {
+            let key = (free, !avoid.contains(physical), last_use);
+
+            if best.is_none() || key > best_key {
                 best = Some(position);
-                best_last_use = last_use;
+                best_key = key;
             }
         }
 
@@ -334,6 +382,7 @@ impl LocalAllocator {
         &mut self,
         register: VirtualRegister,
         position: usize,
+        keep: bool,
         allocation: &mut Allocation,
     ) -> Result<(), AllocationError> {
         if self.inputs[position].is_some_and(|input| input != register) {
@@ -359,7 +408,9 @@ impl LocalAllocator {
                 }
             }
 
-            self.install(register, position);
+            if !keep {
+                self.install(register, position);
+            }
         }
 
         self.inputs[position] = Some(register);
@@ -393,6 +444,8 @@ impl LocalAllocator {
             self.inputs.fill(None);
             self.outputs.fill(false);
 
+            let clobbers = instruction.clobbers();
+
             for offset in 0..range.len() {
                 if let Operand::FixedUse { register, physical } =
                     self.operands[range.start + offset]
@@ -403,7 +456,12 @@ impl LocalAllocator {
                         .position(|&candidate| candidate == physical)
                         .unwrap();
 
-                    self.place_input(register, position, allocation)?;
+                    let live_after =
+                        self.last_use[register.index()].is_some_and(|last| last > index);
+                    let preserved = self.locations[register.index()]
+                        .is_some_and(|source| !clobbers.contains(self.available[source]));
+
+                    self.place_input(register, position, live_after && preserved, allocation)?;
                     self.assignments[offset] = Some(position);
                 }
             }
@@ -412,15 +470,17 @@ impl LocalAllocator {
                 if let Operand::Use(register) = self.operands[range.start + offset] {
                     let position = match self.locations[register.index()] {
                         Some(position) => position,
-                        None => self.choose(function.registers[register.index()], true)?,
+                        None => self.choose(
+                            function.registers[register.index()],
+                            true,
+                            self.crossing[register.index()],
+                        )?,
                     };
 
-                    self.place_input(register, position, allocation)?;
+                    self.place_input(register, position, false, allocation)?;
                     self.assignments[offset] = Some(position);
                 }
             }
-
-            let clobbers = instruction.clobbers();
 
             for position in 0..self.available.len() {
                 if clobbers.contains(self.available[position])
@@ -464,8 +524,11 @@ impl LocalAllocator {
                             return Err(self.error("reuse conflicts with another fixed definition"));
                         }
 
-                        let replacement =
-                            self.choose(function.registers[register.index()], true)?;
+                        let replacement = self.choose(
+                            function.registers[register.index()],
+                            true,
+                            self.crossing[register.index()],
+                        )?;
 
                         self.evict(replacement, allocation)?;
 
@@ -488,7 +551,11 @@ impl LocalAllocator {
 
             for offset in 0..range.len() {
                 if let Operand::Definition(register) = self.operands[range.start + offset] {
-                    let position = self.choose(function.registers[register.index()], false)?;
+                    let position = self.choose(
+                        function.registers[register.index()],
+                        false,
+                        self.crossing[register.index()],
+                    )?;
 
                     self.define(register, position, offset, allocation)?;
                 }

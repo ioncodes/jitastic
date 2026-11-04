@@ -68,6 +68,56 @@ impl BinaryOperation {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Register(VirtualRegister),
+    Immediate(i32),
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Register(register) => write!(f, "{register}"),
+            Self::Immediate(immediate) => write!(f, "{immediate}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Comparison {
+    pub condition: Condition,
+    pub bits: u32,
+    pub left: VirtualRegister,
+    pub right: Source,
+}
+
+impl Comparison {
+    fn operands(&self, visit: &mut impl FnMut(Operand)) -> usize {
+        visit(Operand::Use(self.left));
+
+        match self.right {
+            Source::Register(register) => {
+                visit(Operand::Use(register));
+                2
+            }
+            Source::Immediate(_) => 1,
+        }
+    }
+}
+
+impl fmt::Display for Comparison {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            condition,
+            bits,
+            left,
+            right,
+        } = self;
+
+        write!(f, "cmp{bits}.{condition} {left}, {right}")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Instruction {
     Constant {
@@ -93,19 +143,16 @@ pub enum Instruction {
         bits: u32,
         destination: VirtualRegister,
         left: VirtualRegister,
-        right: VirtualRegister,
+        right: Source,
     },
     Compare {
-        condition: Condition,
-        bits: u32,
+        comparison: Comparison,
         destination: VirtualRegister,
-        left: VirtualRegister,
-        right: VirtualRegister,
     },
     Select {
         bits: u32,
         destination: VirtualRegister,
-        condition: VirtualRegister,
+        condition: Comparison,
         on_true: VirtualRegister,
         on_false: VirtualRegister,
     },
@@ -131,7 +178,7 @@ pub enum Instruction {
         convention: CallingConvention,
     },
     ReturnIf {
-        condition: VirtualRegister,
+        condition: Comparison,
     },
     Return,
 }
@@ -150,20 +197,21 @@ impl MachineInstruction for Instruction {
                 ..
             } => {
                 visit(Operand::Use(left));
-                visit(Operand::Use(right));
+
+                if let Source::Register(right) = right {
+                    visit(Operand::Use(right));
+                }
+
                 visit(Operand::Reuse {
                     register: destination,
                     input: 0,
                 });
             }
             Self::Compare {
+                comparison,
                 destination,
-                left,
-                right,
-                ..
             } => {
-                visit(Operand::Use(left));
-                visit(Operand::Use(right));
+                comparison.operands(&mut visit);
                 visit(Operand::Definition(destination));
             }
             Self::Select {
@@ -173,12 +221,13 @@ impl MachineInstruction for Instruction {
                 on_false,
                 ..
             } => {
-                visit(Operand::Use(condition));
+                let count = condition.operands(&mut visit);
+
                 visit(Operand::Use(on_true));
                 visit(Operand::Use(on_false));
                 visit(Operand::Reuse {
                     register: destination,
-                    input: 2,
+                    input: count + 1,
                 });
             }
             Self::LoadMemory {
@@ -232,7 +281,9 @@ impl MachineInstruction for Instruction {
                     });
                 }
             }
-            Self::ReturnIf { condition } => visit(Operand::Use(condition)),
+            Self::ReturnIf { condition } => {
+                condition.operands(&mut visit);
+            }
             Self::Return => {}
         }
     }
@@ -290,15 +341,9 @@ impl fmt::Display for Instruction {
                 operation.name()
             ),
             Self::Compare {
-                condition,
-                bits,
+                comparison,
                 destination,
-                left,
-                right,
-            } => write!(
-                f,
-                "{destination} = cmp{bits}.set{condition} {left}, {right}"
-            ),
+            } => write!(f, "{destination} = set {comparison}"),
             Self::Select {
                 bits,
                 destination,
@@ -307,7 +352,7 @@ impl fmt::Display for Instruction {
                 on_false,
             } => write!(
                 f,
-                "{destination} = test.cmovne{bits} {condition}, {on_true}, {on_false}"
+                "{destination} = select{bits} {condition}, {on_true}, {on_false}"
             ),
             Self::LoadMemory {
                 destination,
@@ -357,7 +402,7 @@ impl fmt::Display for Instruction {
 
                 f.write_str(")")
             }
-            Self::ReturnIf { condition } => write!(f, "test.ret_if {condition}"),
+            Self::ReturnIf { condition } => write!(f, "ret_if {condition}"),
             Self::Return => write!(f, "ret"),
         }
     }

@@ -5,7 +5,7 @@ use jit_gir::{
 };
 use jit_mir::{MachineFunction, RegisterClass, VirtualRegister};
 
-use crate::{BinaryOperation, CallingConvention, Instruction};
+use crate::{BinaryOperation, CallingConvention, Comparison, Instruction, Source};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LowerError {
@@ -71,11 +71,137 @@ impl Lowerer {
         }
     }
 
-    fn register(&self, value: Value) -> Result<VirtualRegister, LowerError> {
-        match self.values.get(value.index()) {
-            Some(&Some(register)) => Ok(register),
-            _ => Err(self.error(format!("{value} is not defined before use"))),
+    fn register(
+        &mut self,
+        function: &Function,
+        value: Value,
+    ) -> Result<VirtualRegister, LowerError> {
+        if value.index() >= self.current {
+            return Err(self.error(format!("{value} is not defined before use")));
         }
+
+        if let Some(register) = self.values[value.index()] {
+            return Ok(register);
+        }
+
+        let instruction = &function.instructions[value.index()];
+
+        let (destination, lowered) = match instruction.opcode {
+            Opcode::Iconst => {
+                let bits = self.bits(instruction.ty)?;
+                let constant = function
+                    .const_value(value)
+                    .expect("constants are validated when they are lowered");
+                let destination = self.new_register();
+
+                let lowered = Instruction::Constant {
+                    destination,
+                    bits,
+                    value: constant & instruction.ty.mask(),
+                };
+
+                (destination, lowered)
+            }
+            Opcode::Icmp => {
+                let comparison = self.comparison(function, instruction)?;
+                let destination = self.new_register();
+
+                let lowered = Instruction::Compare {
+                    comparison,
+                    destination,
+                };
+
+                (destination, lowered)
+            }
+            _ => return Err(self.error(format!("{value} is not defined before use"))),
+        };
+
+        self.push(function, value.index(), lowered);
+        self.values[value.index()] = Some(destination);
+
+        Ok(destination)
+    }
+
+    fn push(&mut self, function: &Function, index: usize, lowered: Instruction) {
+        let machine_index = self.function.instructions.len() as u32;
+
+        self.function.instructions.push(lowered);
+
+        let comment = function
+            .instruction_comments
+            .get(&InstructionId(index as u32));
+
+        if let Some(comment) = comment {
+            self.function
+                .instruction_comments
+                .insert(machine_index, comment.clone());
+        }
+    }
+
+    fn source(
+        &mut self,
+        function: &Function,
+        value: Value,
+        bits: u32,
+    ) -> Result<Source, LowerError> {
+        if value.index() < self.current
+            && let Some(constant) = function.const_value(value)
+        {
+            let immediate = if bits == 32 {
+                Some(constant as u32 as i32)
+            } else {
+                i32::try_from(constant as i64).ok()
+            };
+
+            if let Some(immediate) = immediate {
+                return Ok(Source::Immediate(immediate));
+            }
+        }
+
+        Ok(Source::Register(self.register(function, value)?))
+    }
+
+    fn comparison(
+        &mut self,
+        function: &Function,
+        instruction: &jit_gir::Instruction,
+    ) -> Result<Comparison, LowerError> {
+        let [a, b] = instruction.args;
+        let bits = self.bits(self.value_type(function, a)?)?;
+
+        let swap = function.const_value(a).is_some() && function.const_value(b).is_none();
+
+        let (condition, left, right) = if swap {
+            (instruction.cc().swapped(), b, a)
+        } else {
+            (instruction.cc(), a, b)
+        };
+
+        Ok(Comparison {
+            condition,
+            bits,
+            left: self.register(function, left)?,
+            right: self.source(function, right, bits)?,
+        })
+    }
+
+    fn condition(&mut self, function: &Function, value: Value) -> Result<Comparison, LowerError> {
+        if self.value_type(function, value)? != Type::Bool {
+            return Err(self.error("condition must be boolean"));
+        }
+
+        let instruction = &function.instructions[value.index()];
+
+        if instruction.opcode == Opcode::Icmp && value.index() < self.current {
+            return self.comparison(function, instruction);
+        }
+
+        Ok(Comparison {
+            condition: Condition::Ne,
+            bits: 32,
+            left: self.register(function, value)?,
+            right: Source::Immediate(0),
+        })
     }
 
     fn value_type(&self, function: &Function, value: Value) -> Result<Type, LowerError> {
@@ -115,33 +241,28 @@ impl Lowerer {
         for (index, instruction) in function.instructions.iter().enumerate() {
             self.current = index;
 
-            let result = if instruction.has_result() {
+            let deferred = matches!(instruction.opcode, Opcode::Iconst | Opcode::Icmp);
+
+            let result = if instruction.has_result() && !deferred {
                 self.bits(instruction.ty)?;
                 Some(self.new_register())
             } else {
                 None
             };
 
-            let destination = || result.ok_or_else(|| self.error("instruction needs a result"));
             let [a, b] = instruction.args;
 
             let lowered = match instruction.opcode {
                 Opcode::Iconst => {
-                    let value = if instruction.ty == Type::I64 {
-                        let Some(&value) = function.consts.get(instruction.imm as usize) else {
-                            return Err(self.error("constant index out of range"));
-                        };
+                    self.bits(instruction.ty)?;
 
-                        value
-                    } else {
-                        u64::from(instruction.imm)
-                    };
-
-                    Instruction::Constant {
-                        destination: destination()?,
-                        bits: self.bits(instruction.ty)?,
-                        value: value & instruction.ty.mask(),
+                    if instruction.ty == Type::I64
+                        && function.consts.get(instruction.imm as usize).is_none()
+                    {
+                        return Err(self.error("constant index out of range"));
                     }
+
+                    None
                 }
                 Opcode::GetState | Opcode::SetState => {
                     let Some(slot) = layout.slots.get(instruction.imm as usize) else {
@@ -164,21 +285,21 @@ impl Lowerer {
                             return Err(self.error("get_state type mismatch"));
                         }
 
-                        Instruction::LoadContext {
-                            destination: destination()?,
+                        Some(Instruction::LoadContext {
+                            destination: result.expect("typed instructions have a result"),
                             bits,
                             offset,
-                        }
+                        })
                     } else {
                         if self.value_type(function, a)? != slot.ty {
                             return Err(self.error("set_state type mismatch"));
                         }
 
-                        Instruction::StoreContext {
-                            source: self.register(a)?,
+                        Some(Instruction::StoreContext {
+                            source: self.register(function, a)?,
                             bits,
                             offset,
-                        }
+                        })
                     }
                 }
                 Opcode::Iadd | Opcode::Isub | Opcode::Band | Opcode::Bor | Opcode::Bxor => {
@@ -202,13 +323,15 @@ impl Lowerer {
                         _ => unreachable!(),
                     };
 
-                    Instruction::Binary {
+                    let bits = self.bits(instruction.ty)?;
+
+                    Some(Instruction::Binary {
                         operation,
-                        bits: self.bits(instruction.ty)?,
-                        destination: destination()?,
-                        left: self.register(a)?,
-                        right: self.register(b)?,
-                    }
+                        bits,
+                        destination: result.expect("typed instructions have a result"),
+                        left: self.register(function, a)?,
+                        right: self.source(function, b, bits)?,
+                    })
                 }
                 Opcode::Icmp => {
                     let left_type = self.value_type(function, a)?;
@@ -217,6 +340,8 @@ impl Lowerer {
                     if instruction.ty != Type::Bool || left_type != right_type {
                         return Err(self.error("comparison type mismatch"));
                     }
+
+                    self.bits(left_type)?;
 
                     let condition = Condition::try_from(instruction.imm)
                         .map_err(|_| self.error("invalid comparison condition"))?;
@@ -230,31 +355,24 @@ impl Lowerer {
                         return Err(self.error("signed boolean comparisons are not supported"));
                     }
 
-                    Instruction::Compare {
-                        condition,
-                        bits: self.bits(left_type)?,
-                        destination: destination()?,
-                        left: self.register(a)?,
-                        right: self.register(b)?,
-                    }
+                    None
                 }
                 Opcode::Select => {
-                    let condition = instruction.select_cond();
-
-                    if self.value_type(function, condition)? != Type::Bool
-                        || self.value_type(function, a)? != instruction.ty
+                    if self.value_type(function, a)? != instruction.ty
                         || self.value_type(function, b)? != instruction.ty
                     {
                         return Err(self.error("select type mismatch"));
                     }
 
-                    Instruction::Select {
+                    let condition = self.condition(function, instruction.select_cond())?;
+
+                    Some(Instruction::Select {
                         bits: self.bits(instruction.ty)?,
-                        destination: destination()?,
-                        condition: self.register(condition)?,
-                        on_true: self.register(a)?,
-                        on_false: self.register(b)?,
-                    }
+                        destination: result.expect("typed instructions have a result"),
+                        condition,
+                        on_true: self.register(function, a)?,
+                        on_false: self.register(function, b)?,
+                    })
                 }
                 Opcode::Load | Opcode::Store => {
                     if !matches!(self.value_type(function, a)?, Type::I32 | Type::I64) {
@@ -274,20 +392,20 @@ impl Lowerer {
                     }
 
                     if instruction.opcode == Opcode::Load {
-                        Instruction::LoadMemory {
-                            destination: destination()?,
-                            address: self.register(a)?,
+                        Some(Instruction::LoadMemory {
+                            destination: result.expect("typed instructions have a result"),
+                            address: self.register(function, a)?,
                             size: instruction.imm,
                             bits,
                             convention: self.convention,
-                        }
+                        })
                     } else {
-                        Instruction::StoreMemory {
-                            address: self.register(a)?,
-                            value: self.register(b)?,
+                        Some(Instruction::StoreMemory {
+                            address: self.register(function, a)?,
+                            value: self.register(function, b)?,
                             size: instruction.imm,
                             convention: self.convention,
-                        }
+                        })
                     }
                 }
                 Opcode::Call => {
@@ -318,7 +436,8 @@ impl Lowerer {
                     }
 
                     let context = self.new_register();
-                    let mut registers = vec![context];
+                    let mut registers = Vec::with_capacity(arguments.len() + 1);
+                    registers.push(context);
 
                     for (&argument, &ty) in arguments.iter().zip(&target.parameters) {
                         let supported = matches!(ty, Type::I32 | Type::I64);
@@ -327,7 +446,7 @@ impl Lowerer {
                             return Err(self.error("unsupported or mismatched host argument type"));
                         }
 
-                        registers.push(self.register(argument)?);
+                        registers.push(self.register(function, argument)?);
                     }
 
                     self.function
@@ -336,49 +455,34 @@ impl Lowerer {
                             destination: context,
                         });
 
-                    Instruction::Call {
+                    Some(Instruction::Call {
                         name: target.name,
                         address: target.address,
                         arguments: registers,
                         destination: result,
                         return_bits: target.return_type.bits(),
                         convention: self.convention,
-                    }
+                    })
                 }
-                Opcode::ExitIf => {
-                    if self.value_type(function, a)? != Type::Bool {
-                        return Err(self.error("exit condition must be boolean"));
-                    }
-
-                    Instruction::ReturnIf {
-                        condition: self.register(a)?,
-                    }
-                }
+                Opcode::ExitIf => Some(Instruction::ReturnIf {
+                    condition: self.condition(function, a)?,
+                }),
                 Opcode::Exit => {
                     if index + 1 != function.instructions.len() {
                         return Err(self.error("exit must be the last instruction"));
                     }
 
-                    Instruction::Return
+                    Some(Instruction::Return)
                 }
                 opcode => {
                     return Err(self.error(format!("{opcode} lowering is not implemented yet")));
                 }
             };
 
-            let machine_index = self.function.instructions.len() as u32;
-
-            self.function.instructions.push(lowered);
             self.values[index] = result;
 
-            let comment = function
-                .instruction_comments
-                .get(&InstructionId(index as u32));
-
-            if let Some(comment) = comment {
-                self.function
-                    .instruction_comments
-                    .insert(machine_index, comment.clone());
+            if let Some(lowered) = lowered {
+                self.push(function, index, lowered);
             }
         }
 

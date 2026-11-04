@@ -170,6 +170,21 @@ impl Condition {
         }
     }
 
+    pub const fn swapped(self) -> Condition {
+        match self {
+            Condition::Eq => Condition::Eq,
+            Condition::Ne => Condition::Ne,
+            Condition::Ult => Condition::Ugt,
+            Condition::Ule => Condition::Uge,
+            Condition::Ugt => Condition::Ult,
+            Condition::Uge => Condition::Ule,
+            Condition::Slt => Condition::Sgt,
+            Condition::Sle => Condition::Sge,
+            Condition::Sgt => Condition::Slt,
+            Condition::Sge => Condition::Sle,
+        }
+    }
+
     pub fn eval(self, a: u64, b: u64, bits: u32) -> bool {
         assert!((1..=64).contains(&bits), "invalid comparison width: {bits}");
 

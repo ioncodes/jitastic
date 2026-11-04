@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::{BitOr, BitOrAssign};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RegisterClass {
@@ -86,6 +87,10 @@ impl RegisterSet {
         self.0[register.class.index()] & (1 << register.number) != 0
     }
 
+    pub fn is_empty(self) -> bool {
+        self.0.iter().all(|&bits| bits == 0)
+    }
+
     pub fn iter(self) -> impl Iterator<Item = PhysicalRegister> {
         RegisterClass::ALL.into_iter().flat_map(move |class| {
             let mut bits = self.0[class.index()];
@@ -113,5 +118,22 @@ impl FromIterator<PhysicalRegister> for RegisterSet {
         }
 
         set
+    }
+}
+
+impl BitOr for RegisterSet {
+    type Output = Self;
+
+    fn bitor(mut self, other: Self) -> Self {
+        self |= other;
+        self
+    }
+}
+
+impl BitOrAssign for RegisterSet {
+    fn bitor_assign(&mut self, other: Self) {
+        for (bits, other) in self.0.iter_mut().zip(other.0) {
+            *bits |= other;
+        }
     }
 }

@@ -4,11 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-disasm = ["dep:iced-x86"]
+disasm = ["iced-x86/decoder", "iced-x86/intel"]
 
 [dependencies]
 jit-gir = { path = "../../jit-gir" }
 jit-mir = { path = "../../jit-mir" }
-dynasm = "5.1.0"
-dynasmrt = "5.1.0"
-iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "intel"], optional = true }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "code_asm"] }
