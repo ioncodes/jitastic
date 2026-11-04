@@ -1,12 +1,11 @@
 use std::io;
-use std::ptr::NonNull;
 
 use crate::os;
 
 const CODE_ALIGNMENT: usize = 16;
 
 pub struct CodeArena {
-    base: NonNull<u8>,
+    mapping: os::Mapping,
     capacity: usize,
     used: usize,
     page_size: usize,
@@ -16,10 +15,10 @@ impl CodeArena {
     pub fn new(capacity: usize) -> io::Result<Self> {
         let page_size = os::page_size();
         let capacity = capacity.max(1).next_multiple_of(page_size);
-        let base = unsafe { os::map(capacity)? };
+        let mapping = unsafe { os::map(capacity)? };
 
         Ok(Self {
-            base,
+            mapping,
             capacity,
             used: 0,
             page_size,
@@ -48,14 +47,14 @@ impl CodeArena {
         let pages = end.next_multiple_of(self.page_size) - first_page;
 
         let target = unsafe {
-            let page = self.base.as_ptr().add(first_page);
-            let target = self.base.as_ptr().add(start);
+            let writable = self.mapping.writable.as_ptr();
+            let executable = self.mapping.executable.as_ptr();
 
-            os::protect(page, pages, false)?;
-            std::ptr::copy_nonoverlapping(code.as_ptr(), target, code.len());
-            os::protect(page, pages, true)?;
+            os::begin_write(writable.add(first_page), pages)?;
+            std::ptr::copy_nonoverlapping(code.as_ptr(), writable.add(start), code.len());
+            os::finish_write(executable.add(first_page), pages)?;
 
-            target
+            executable.add(start)
         };
 
         self.used = end;
@@ -66,6 +65,6 @@ impl CodeArena {
 
 impl Drop for CodeArena {
     fn drop(&mut self) {
-        unsafe { os::unmap(self.base, self.capacity) };
+        unsafe { os::unmap(self.mapping, self.capacity) };
     }
 }

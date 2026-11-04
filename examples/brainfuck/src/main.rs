@@ -1,7 +1,11 @@
 mod frontend;
+mod timings;
+
+use std::time::Instant;
 
 use frontend::{BrainfuckFrontend, Context, TAPE_SIZE};
 use jit_gir::{BlockBuilder, Frontend, MemoryRegion};
+use timings::Timings;
 
 const DEFAULT_PROGRAM: &[u8] = b"
 >++++++++[<+++++++++>-]<.>++++[<+++++++>-]<+.+++++++..+++.>>++++++[<+++++++>-]<+
@@ -52,8 +56,11 @@ fn main() {
     let mut arena = jit_rt::CodeArena::new(16 << 20).expect("cannot map code memory");
     let mut cache: Vec<Option<x64::EntryPoint>> = vec![None; program.len()];
 
-    eprintln!("{}", frontend.layout());
-    eprintln!("{}", frontend.host_functions());
+    #[cfg(feature = "dump")]
+    {
+        eprintln!("{}", frontend.layout());
+        eprintln!("{}", frontend.host_functions());
+    }
 
     let mut tape = vec![0u8; TAPE_SIZE as usize];
     let callbacks = x64::MemoryCallbacks {
@@ -64,41 +71,74 @@ fn main() {
 
     let end = program.len() as u64;
     let mut context = Context::default();
+    let mut timings = Timings::default();
+    let started = Instant::now();
 
     while context.pc < end {
         let entry = *cache[context.pc as usize].get_or_insert_with(|| {
+            let mut block_timings = Timings::default();
+
+            let start = Instant::now();
             let block = blocks
                 .build(&memory, context.pc)
                 .unwrap_or_else(|| panic!("cannot translate command {}", context.pc));
+            block_timings.gir = start.elapsed();
 
+            #[cfg(feature = "dump")]
             eprintln!("{}", block.function.display(frontend.host_functions()));
 
+            let start = Instant::now();
             let machine = lowerer
                 .lower(block.function, frontend.layout(), frontend.host_functions())
                 .expect("cannot lower brainfuck block to x64 MIR");
+            block_timings.lower = start.elapsed();
 
+            #[cfg(feature = "dump")]
             eprintln!("{machine}");
 
+            let start = Instant::now();
             allocator
                 .allocate(machine, &x64::ALLOCATABLE_REGISTERS, &mut allocation)
                 .expect("cannot allocate brainfuck registers");
+            block_timings.allocate = start.elapsed();
 
+            let start = Instant::now();
             let code = x64::assemble(machine, &allocation, x64::CallingConvention::native())
                 .expect("cannot assemble brainfuck block");
+            block_timings.assemble = start.elapsed();
 
+            #[cfg(feature = "dump")]
             eprintln!(
                 "x64 func {} {{\n{}}}",
                 machine.name,
                 x64::disassemble(&code)
             );
 
+            let start = Instant::now();
             let entry = arena.allocate(&code).expect("cannot place brainfuck block");
+            block_timings.place = start.elapsed();
+
+            #[cfg(feature = "dump")]
+            eprintln!(
+                "timings: {block_timings}
+"
+            );
+
+            timings += block_timings;
+
             unsafe { std::mem::transmute::<*const u8, x64::EntryPoint>(entry) }
         });
 
         unsafe { entry((&raw mut context).cast(), &callbacks) };
     }
 
+    let elapsed = started.elapsed();
     let compiled = cache.iter().flatten().count();
+
     eprintln!("Compiled {end} ops into {compiled} blocks.");
+    eprintln!("Compile timings: {timings}");
+    eprintln!(
+        "Run time: {:?} executing, {elapsed:?} total",
+        elapsed - timings.total()
+    );
 }
