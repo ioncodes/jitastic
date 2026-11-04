@@ -97,9 +97,18 @@ pub fn assemble(
     allocation: &Allocation,
     convention: CallingConvention,
 ) -> Result<Vec<u8>, AssemblyError> {
-    let registers = Registers::standalone();
+    let registers = Registers::standalone(Vec::new());
     let code = assemble_inner(function, allocation, convention, None, &registers)?;
+    Ok(code.bytes)
+}
 
+pub(crate) fn assemble_standalone(
+    function: &MachineFunction<Instruction>,
+    allocation: &Allocation,
+    convention: CallingConvention,
+    registers: &Registers,
+) -> Result<Vec<u8>, AssemblyError> {
+    let code = assemble_inner(function, allocation, convention, None, registers)?;
     Ok(code.bytes)
 }
 
@@ -132,6 +141,10 @@ fn assemble_inner(
         .into_iter()
         .map(PhysicalRegister::integer)
         .collect();
+
+    for field in &registers.fields {
+        used.insert(field.register);
+    }
 
     for index in 0..allocation.instruction_count() {
         for &register in allocation.registers(index) {
@@ -234,6 +247,10 @@ fn assemble_inner(
             }
         }
 
+        for field in &registers.fields {
+            link::load_field(&mut assembler.code, registers.context, field)?;
+        }
+
         None
     };
 
@@ -245,6 +262,10 @@ fn assemble_inner(
     let epilogue = assembler.length;
 
     if linked.is_none() {
+        for field in &registers.fields {
+            link::store_field(&mut assembler.code, registers.context, field)?;
+        }
+
         if frame != 0 {
             assembler.code.add(rsp, frame)?;
         }
@@ -537,6 +558,28 @@ impl Emitter<Instruction> for Assembler<'_> {
                     64 => self.code.mov(qword_ptr(context + offset), GPR64[source])?,
                     _ => return Err(AssemblyError("unsupported context store width".into())),
                 }
+            }
+            Instruction::ReadPinned { field, .. } => {
+                let destination = register(0);
+                let pinned = usize::from(field.register.number());
+
+                sized!(field.slot.bits, "unsupported pinned field width", |gpr| {
+                    self.code.mov(gpr[destination], gpr[pinned])?
+                });
+            }
+            Instruction::WritePinned { field, .. } => {
+                let source = register(0);
+                let pinned = usize::from(field.register.number());
+
+                sized!(field.slot.bits, "unsupported pinned field width", |gpr| {
+                    self.code.mov(gpr[pinned], gpr[source])?
+                });
+            }
+            Instruction::FlushPinned { field } => {
+                link::store_field(&mut self.code, self.registers.context, &field)?;
+            }
+            Instruction::ReloadPinned { field } => {
+                link::load_field(&mut self.code, self.registers.context, &field)?;
             }
             Instruction::Binary {
                 operation: BinaryOperation::And,

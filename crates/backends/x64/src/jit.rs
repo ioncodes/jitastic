@@ -6,17 +6,20 @@ use std::marker::PhantomData;
 use std::ptr;
 use std::rc::Rc;
 
-use jit_gir::{BlockBuilder, Frontend, Function, Guest, GuestMem, Opcode, Optimizations, Type};
+use jit_gir::{
+    BlockBuilder, Frontend, Function, Guest, GuestMem, Opcode, Optimizations, SlotLayout, SlotSet,
+    Type,
+};
 use jit_mir::{Allocation, AllocationError, LocalAllocator, MachineFunction};
 use jit_rt::{CodeArena, DataMemory, MemoryAccess};
 
-use crate::emit::assemble_linked;
+use crate::emit::{assemble_linked, assemble_standalone};
 use crate::link::{
     self, LinkTable, LinkedEntry, Patch, Registers, RunContext, RunEntry, RunResult,
 };
 use crate::{
     AssemblyError, CallingConvention, ContextSlot, EntryPoint, Instruction, LowerError, Lowerer,
-    assemble,
+    PinnedField,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +28,7 @@ pub struct Config {
     pub arena_capacity: usize,
     pub max_block_instructions: usize,
     pub optimizations: Optimizations,
+    pub pinned: SlotSet,
 }
 
 impl Default for Config {
@@ -34,6 +38,7 @@ impl Default for Config {
             arena_capacity: 16 << 20,
             max_block_instructions: 64,
             optimizations: Optimizations::default(),
+            pinned: SlotSet::empty(),
         }
     }
 }
@@ -46,6 +51,7 @@ pub enum JitError {
     Layout(&'static str),
     AddressSpace,
     ProgramCounter,
+    Pin(&'static str),
     Memory(u64),
     Translate(u64),
     Lower(LowerError),
@@ -69,6 +75,7 @@ impl fmt::Display for JitError {
             Self::ProgramCounter => {
                 f.write_str("program counter must name a non-overlapping I32 or I64 guest slot")
             }
+            Self::Pin(reason) => write!(f, "cannot pin guest slot to a register: {reason}"),
             Self::Memory(address) => write!(
                 f,
                 "guest memory is too small for the compiled blocks at 0x{address:x}"
@@ -256,16 +263,8 @@ impl<'g, S> Compiler<'g, S> {
         let pc = match guest.program_counter {
             Some(id) => {
                 let slot = slots.get(id.index()).ok_or(JitError::ProgramCounter)?;
-                let start = slot.offset;
-                let end = start + slot.ty.bits().div_ceil(8);
 
-                let overlaps = slots.iter().enumerate().any(|(index, other)| {
-                    let other_end = other.offset + other.ty.bits().div_ceil(8);
-
-                    index != id.index() && start < other_end && other.offset < end
-                });
-
-                if overlaps || !matches!(slot.ty, Type::I32 | Type::I64) {
+                if overlaps(slots, id.index()) || !matches!(slot.ty, Type::I32 | Type::I64) {
                     return Err(JitError::ProgramCounter);
                 }
 
@@ -285,6 +284,38 @@ impl<'g, S> Compiler<'g, S> {
             mask.checked_add(8).ok_or(JitError::AddressSpace)?;
         }
 
+        let mut fields = Vec::new();
+
+        for id in config.pinned.iter() {
+            let slot = slots
+                .get(id.index())
+                .ok_or(JitError::Pin("pinned slot is out of range"))?;
+            let register = *link::PINNED_REGISTERS
+                .get(fields.len())
+                .ok_or(JitError::Pin("too many pinned slots"))?;
+
+            if !matches!(slot.ty, Type::I32 | Type::I64) {
+                return Err(JitError::Pin("pinned slot must be I32 or I64"));
+            }
+
+            if overlaps(slots, id.index()) {
+                return Err(JitError::Pin("pinned slot overlaps another slot"));
+            }
+
+            if guest.program_counter == Some(id) {
+                return Err(JitError::Pin("program counter cannot be pinned"));
+            }
+
+            let offset = i32::try_from(slot.offset)
+                .map_err(|_| JitError::Pin("pinned slot offset exceeds signed displacement"))?;
+            let slot = ContextSlot {
+                offset,
+                bits: slot.ty.bits(),
+            };
+
+            fields.push(PinnedField { slot, register });
+        }
+
         Ok(Self {
             guest,
             config,
@@ -294,10 +325,11 @@ impl<'g, S> Compiler<'g, S> {
                     CallingConvention::native(),
                     config.access,
                     config.optimizations,
+                    fields.clone(),
                 ),
                 ..Pipeline::default()
             },
-            registers: Registers::standalone(),
+            registers: Registers::standalone(fields),
             arena: Rc::new(CodeArena::new(config.arena_capacity)?),
             pc,
             _state: PhantomData,
@@ -307,10 +339,11 @@ impl<'g, S> Compiler<'g, S> {
     pub fn compile(&mut self, function: &Function) -> Result<Block<S>, JitError> {
         self.pipeline.run(self.guest, &self.registers, function)?;
 
-        let code = assemble(
+        let code = assemble_standalone(
             self.pipeline.machine(),
             &self.pipeline.allocation,
             CallingConvention::native(),
+            &self.registers,
         )?;
         let entry = self.arena.allocate(&code)?;
 
@@ -391,6 +424,18 @@ impl<'g, S> Compiler<'g, S> {
     }
 }
 
+fn overlaps(slots: &[SlotLayout], index: usize) -> bool {
+    let slot = &slots[index];
+    let start = slot.offset;
+    let end = start + slot.ty.bits().div_ceil(8);
+
+    slots.iter().enumerate().any(|(other_index, other)| {
+        let other_end = other.offset + other.ty.bits().div_ceil(8);
+
+        other_index != index && start < other_end && other.offset < end
+    })
+}
+
 const DISPATCH_SLOTS: usize = 4096;
 
 pub struct Jit<'a, F: Frontend> {
@@ -409,7 +454,7 @@ pub struct Jit<'a, F: Frontend> {
 impl<'a, F: Frontend> Jit<'a, F> {
     pub fn new(frontend: &'a F, config: Config) -> Result<Self, JitError> {
         let compiler = Compiler::new(frontend.guest(), config)?;
-        let registers = Registers::linked()?;
+        let registers = Registers::linked(compiler.registers.fields.clone())?;
         let (enter, exit) = create_trampoline(&compiler.arena, &registers)?;
 
         Ok(Self {

@@ -117,6 +117,10 @@ impl BrainfuckFrontend {
         self.end
     }
 
+    pub fn pointer(&self) -> Slot {
+        self.pointer
+    }
+
     fn exit_at(&self, builder: &mut FunctionBuilder, address: u64) {
         let pc = builder.iconst(Type::I64, address);
         builder.set_state(self.pc, pc);

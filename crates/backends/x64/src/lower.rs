@@ -1,12 +1,15 @@
 use std::fmt;
 
 use jit_gir::{
-    Condition, Endian, Function, Guest, InstructionId, Opcode, Optimizations, Slot, Type, Value,
+    Condition, Effects, Endian, Function, Guest, InstructionId, Opcode, Optimizations, Slot, Type,
+    Value,
 };
 use jit_mir::{MachineFunction, RegisterClass, VirtualRegister};
 use jit_rt::MemoryAccess;
 
-use crate::{BinaryOperation, CallingConvention, Comparison, ContextSlot, Instruction, Source};
+use crate::{
+    BinaryOperation, CallingConvention, Comparison, ContextSlot, Instruction, PinnedField, Source,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LowerError {
@@ -30,9 +33,12 @@ pub struct Lowerer {
     convention: CallingConvention,
     access: MemoryAccess,
     optimizations: Optimizations,
+    pinned: Vec<PinnedField>,
+    slot_pins: Vec<Option<PinnedField>>,
     function: MachineFunction<Instruction>,
     values: Vec<Option<VirtualRegister>>,
     live: Vec<bool>,
+    last_use: Vec<usize>,
     pc: Option<ContextSlot>,
     current: usize,
 }
@@ -43,6 +49,7 @@ impl Default for Lowerer {
             CallingConvention::native(),
             MemoryAccess::Direct,
             Optimizations::default(),
+            Vec::new(),
         )
     }
 }
@@ -52,14 +59,18 @@ impl Lowerer {
         convention: CallingConvention,
         access: MemoryAccess,
         optimizations: Optimizations,
+        pinned: Vec<PinnedField>,
     ) -> Self {
         Self {
             convention,
             access,
             optimizations,
+            pinned,
+            slot_pins: Vec::new(),
             function: MachineFunction::default(),
             values: Vec::new(),
             live: Vec::new(),
+            last_use: Vec::new(),
             pc: None,
             current: 0,
         }
@@ -81,12 +92,56 @@ impl Lowerer {
             None => None,
         };
 
+        self.slot_pins.clear();
+
+        for slot in &guest.layout.slots {
+            let pinned = match i32::try_from(slot.offset) {
+                Ok(offset) => {
+                    let context = ContextSlot {
+                        offset,
+                        bits: slot.ty.bits(),
+                    };
+
+                    self.pinned
+                        .iter()
+                        .find(|field| field.slot == context)
+                        .copied()
+                }
+                Err(_) => None,
+            };
+
+            self.slot_pins.push(pinned);
+        }
+
         self.function.clear();
         self.values.clear();
         self.values.resize(function.instructions.len(), None);
         self.live.clear();
         self.live
             .resize(function.instructions.len(), !self.optimizations.dead_code);
+        self.last_use.clear();
+        self.last_use.resize(function.instructions.len(), 0);
+
+        for (index, instruction) in function.instructions.iter().enumerate() {
+            for operand in instruction.operands(function) {
+                self.last_use[operand.index()] = index;
+            }
+        }
+
+        for index in (0..function.instructions.len()).rev() {
+            let instruction = &function.instructions[index];
+
+            if instruction.opcode != Opcode::Icmp {
+                continue;
+            }
+
+            let last = self.last_use[index];
+
+            for operand in instruction.operands(function) {
+                let use_index = &mut self.last_use[operand.index()];
+                *use_index = (*use_index).max(last);
+            }
+        }
 
         if self.optimizations.dead_code {
             for index in (0..function.instructions.len()).rev() {
@@ -177,6 +232,22 @@ impl Lowerer {
 
                 (destination, lowered)
             }
+            Opcode::GetState => {
+                let pinned = self.slot_pins.get(instruction.imm as usize).copied();
+
+                let Some(field) = pinned.flatten() else {
+                    return Err(self.error(format!("{value} is not defined before use")));
+                };
+
+                let destination = self.new_register();
+                self.push(
+                    function,
+                    value.index(),
+                    Instruction::ReadPinned { destination, field },
+                );
+
+                return Ok(destination);
+            }
             _ => return Err(self.error(format!("{value} is not defined before use"))),
         };
 
@@ -184,6 +255,61 @@ impl Lowerer {
         self.values[value.index()] = Some(destination);
 
         Ok(destination)
+    }
+
+    fn materialize_reads(&mut self, function: &Function, field: PinnedField, index: usize) {
+        for earlier in 0..index {
+            let instruction = &function.instructions[earlier];
+            let pinned = instruction.opcode == Opcode::GetState
+                && self
+                    .slot_pins
+                    .get(instruction.imm as usize)
+                    .copied()
+                    .flatten()
+                    == Some(field);
+
+            if !pinned
+                || !self.live[earlier]
+                || self.values[earlier].is_some()
+                || self.last_use[earlier] <= index
+            {
+                continue;
+            }
+
+            let destination = self.new_register();
+            self.push(
+                function,
+                earlier,
+                Instruction::ReadPinned { destination, field },
+            );
+            self.values[earlier] = Some(destination);
+        }
+    }
+
+    fn callback(&mut self, function: &Function, index: usize, call: Instruction, effects: Effects) {
+        if effects.reads_state {
+            for &field in &self.pinned {
+                self.function
+                    .instructions
+                    .push(Instruction::FlushPinned { field });
+            }
+        }
+
+        if effects.writes_state {
+            for position in 0..self.pinned.len() {
+                self.materialize_reads(function, self.pinned[position], index);
+            }
+        }
+
+        self.push(function, index, call);
+
+        if effects.writes_state {
+            for &field in &self.pinned {
+                self.function
+                    .instructions
+                    .push(Instruction::ReloadPinned { field });
+            }
+        }
     }
 
     fn push(&mut self, function: &Function, index: usize, lowered: Instruction) {
@@ -304,7 +430,13 @@ impl Lowerer {
                 continue;
             }
 
-            let deferred = matches!(instruction.opcode, Opcode::Iconst | Opcode::Icmp);
+            let pinned_read = instruction.opcode == Opcode::GetState
+                && self
+                    .slot_pins
+                    .get(instruction.imm as usize)
+                    .is_some_and(Option::is_some);
+            let deferred =
+                matches!(instruction.opcode, Opcode::Iconst | Opcode::Icmp) || pinned_read;
 
             let result = if instruction.has_result() && !deferred {
                 self.bits(instruction.ty)?;
@@ -342,27 +474,40 @@ impl Lowerer {
 
                     let offset = i32::try_from(slot.offset)
                         .map_err(|_| self.error("context offset exceeds signed displacement"))?;
+                    let pinned = self.slot_pins[instruction.imm as usize];
 
                     if instruction.opcode == Opcode::GetState {
                         if instruction.ty != slot.ty {
                             return Err(self.error("get_state type mismatch"));
                         }
 
-                        Some(Instruction::LoadContext {
-                            destination: result.expect("typed instructions have a result"),
-                            bits,
-                            offset,
-                        })
+                        match pinned {
+                            Some(_) => None,
+                            None => Some(Instruction::LoadContext {
+                                destination: result.expect("typed instructions have a result"),
+                                bits,
+                                offset,
+                            }),
+                        }
                     } else {
                         if self.value_type(function, a)? != slot.ty {
                             return Err(self.error("set_state type mismatch"));
                         }
 
-                        Some(Instruction::StoreContext {
-                            source: self.register(function, a)?,
-                            bits,
-                            offset,
-                        })
+                        let source = self.register(function, a)?;
+
+                        match pinned {
+                            Some(field) => {
+                                self.materialize_reads(function, field, index);
+
+                                Some(Instruction::WritePinned { source, field })
+                            }
+                            None => Some(Instruction::StoreContext {
+                                source,
+                                bits,
+                                offset,
+                            }),
+                        }
                     }
                 }
                 Opcode::Iadd | Opcode::Isub | Opcode::Band | Opcode::Bor | Opcode::Bxor => {
@@ -463,13 +608,18 @@ impl Lowerer {
                     let address = self.register(function, a)?;
 
                     match (instruction.opcode, self.access) {
-                        (Opcode::Load, MemoryAccess::Callbacks) => Some(Instruction::LoadMemory {
-                            destination: result.expect("typed instructions have a result"),
-                            address,
-                            size,
-                            bits,
-                            convention: self.convention,
-                        }),
+                        (Opcode::Load, MemoryAccess::Callbacks) => {
+                            let load = Instruction::LoadMemory {
+                                destination: result.expect("typed instructions have a result"),
+                                address,
+                                size,
+                                bits,
+                                convention: self.convention,
+                            };
+                            self.callback(function, index, load, Effects::ALL);
+
+                            None
+                        }
                         (Opcode::Load, MemoryAccess::Direct) if swap => {
                             let loaded = self.new_register();
 
@@ -492,12 +642,17 @@ impl Lowerer {
                             size,
                             bits,
                         }),
-                        (_, MemoryAccess::Callbacks) => Some(Instruction::StoreMemory {
-                            address,
-                            value: self.register(function, b)?,
-                            size,
-                            convention: self.convention,
-                        }),
+                        (_, MemoryAccess::Callbacks) => {
+                            let store = Instruction::StoreMemory {
+                                address,
+                                value: self.register(function, b)?,
+                                size,
+                                convention: self.convention,
+                            };
+                            self.callback(function, index, store, Effects::ALL);
+
+                            None
+                        }
                         (_, MemoryAccess::Direct) => {
                             let mut value = self.register(function, b)?;
 
@@ -568,14 +723,17 @@ impl Lowerer {
                             destination: context,
                         });
 
-                    Some(Instruction::Call {
+                    let call = Instruction::Call {
                         name: target.name,
                         address: target.address,
                         arguments: registers,
                         destination: result,
                         return_bits: target.return_type.bits(),
                         convention: self.convention,
-                    })
+                    };
+                    self.callback(function, index, call, target.effects);
+
+                    None
                 }
                 Opcode::ExitIf => Some(Instruction::ReturnIf {
                     condition: self.condition(function, a)?,

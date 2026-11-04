@@ -3,7 +3,7 @@ mod frontend;
 use std::time::Instant;
 
 use frontend::{BrainfuckFrontend, Context, TAPE_SIZE};
-use jit_gir::MemoryRegion;
+use jit_gir::{MemoryRegion, SlotSet};
 use jit_rt::DataMemory;
 use x64::{Config, Jit};
 
@@ -30,7 +30,11 @@ fn main() {
         bytes: &program,
     };
 
-    let mut jit = Jit::new(&frontend, Config::default()).expect("cannot create the JIT");
+    let config = Config {
+        pinned: SlotSet::from_iter([frontend.pointer()]),
+        ..Config::default()
+    };
+    let mut jit = Jit::new(&frontend, config).expect("cannot create the JIT");
     let mut tape = vec![0u8; TAPE_SIZE as usize];
     let mut context = Context::default();
     let mut address = 0;

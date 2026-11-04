@@ -6,7 +6,7 @@ use jit_mir::PhysicalRegister;
 use jit_rt::CodeArena;
 
 use crate::emit::{ALLOCATABLE_REGISTERS, GPR32, GPR64};
-use crate::{AssemblyError, CallingConvention, ContextSlot};
+use crate::{AssemblyError, CallingConvention, PinnedField};
 
 const LINK_REGISTERS: [PhysicalRegister; 10] = [
     PhysicalRegister::integer(0),
@@ -21,7 +21,10 @@ const LINK_REGISTERS: [PhysicalRegister; 10] = [
     PhysicalRegister::integer(3),
 ];
 
-const SUCCESSOR_PLACEHOLDER: u64 = 06969_6767_6969_6767;
+pub(crate) const PINNED_REGISTERS: [PhysicalRegister; 2] =
+    [PhysicalRegister::integer(3), PhysicalRegister::integer(5)];
+
+const SUCCESSOR_PLACEHOLDER: u64 = 0x6969_6767_6969_6767;
 
 pub(crate) const FRAME_SIZE: i32 = 4088;
 
@@ -31,13 +34,6 @@ pub(crate) const CONTINUE: u64 = 1;
 pub(crate) type LinkTable = HashMap<u64, Link>;
 pub(crate) type LinkedEntry = *const u8;
 pub(crate) type RunEntry = unsafe extern "C" fn(*mut u8, *mut u8, *mut RunContext, LinkedEntry);
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PinnedField {
-    pub slot: ContextSlot,
-    pub register: u8,
-    pub writeback: bool,
-}
 
 #[derive(Debug)]
 struct Stubs {
@@ -59,26 +55,29 @@ pub(crate) struct Registers {
 }
 
 impl Registers {
-    pub fn standalone() -> Self {
+    pub fn standalone(fields: Vec<PinnedField>) -> Self {
+        let allocatable = unpinned(&ALLOCATABLE_REGISTERS, &fields);
+
         Self {
             context: 15,
             memory: 14,
             run: 13,
             budget: 12,
-            fields: Vec::new(),
-            allocatable: ALLOCATABLE_REGISTERS.to_vec(),
+            fields,
+            allocatable,
             stubs: None,
         }
     }
 
-    pub fn linked() -> Result<Self, AssemblyError> {
+    pub fn linked(fields: Vec<PinnedField>) -> Result<Self, AssemblyError> {
+        let allocatable = unpinned(&LINK_REGISTERS, &fields);
         let mut registers = Self {
             context: 15,
             memory: 14,
             run: 13,
             budget: 12,
-            fields: Vec::new(),
-            allocatable: LINK_REGISTERS.to_vec(),
+            fields,
+            allocatable,
             stubs: None,
         };
 
@@ -115,6 +114,20 @@ impl Registers {
 
         Ok(())
     }
+}
+
+fn unpinned(registers: &[PhysicalRegister], fields: &[PinnedField]) -> Vec<PhysicalRegister> {
+    let mut allocatable = Vec::with_capacity(registers.len());
+
+    for &register in registers {
+        let pinned = fields.iter().any(|field| field.register == register);
+
+        if !pinned {
+            allocatable.push(register);
+        }
+    }
+
+    allocatable
 }
 
 impl Stubs {
@@ -256,9 +269,7 @@ pub(crate) fn trampoline(
     code.reset();
 
     for field in &registers.fields {
-        if field.writeback {
-            store_field(&mut code, registers.context, field)?;
-        }
+        store_field(&mut code, registers.context, field)?;
     }
 
     code.mov(qword_ptr(run + remaining), budget)?;
@@ -280,7 +291,7 @@ pub(crate) fn load_field(
     field: &PinnedField,
 ) -> Result<(), AssemblyError> {
     let context = GPR64[usize::from(context)];
-    let register = usize::from(field.register);
+    let register = usize::from(field.register.number());
 
     match field.slot.bits {
         32 => code.mov(GPR32[register], dword_ptr(context + field.slot.offset))?,
@@ -297,7 +308,7 @@ pub(crate) fn store_field(
     field: &PinnedField,
 ) -> Result<(), AssemblyError> {
     let context = GPR64[usize::from(context)];
-    let register = usize::from(field.register);
+    let register = usize::from(field.register.number());
 
     match field.slot.bits {
         32 => code.mov(dword_ptr(context + field.slot.offset), GPR32[register])?,

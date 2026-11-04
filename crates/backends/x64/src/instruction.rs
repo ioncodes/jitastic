@@ -124,6 +124,12 @@ pub struct ContextSlot {
     pub bits: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedField {
+    pub slot: ContextSlot,
+    pub register: PhysicalRegister,
+}
+
 #[derive(Clone, Debug)]
 pub enum Instruction {
     Constant {
@@ -143,6 +149,20 @@ pub enum Instruction {
         source: VirtualRegister,
         bits: u32,
         offset: i32,
+    },
+    ReadPinned {
+        destination: VirtualRegister,
+        field: PinnedField,
+    },
+    WritePinned {
+        source: VirtualRegister,
+        field: PinnedField,
+    },
+    FlushPinned {
+        field: PinnedField,
+    },
+    ReloadPinned {
+        field: PinnedField,
     },
     Binary {
         operation: BinaryOperation,
@@ -226,8 +246,12 @@ impl MachineInstruction for Instruction {
         match *self {
             Self::Constant { destination, .. }
             | Self::ContextAddress { destination }
-            | Self::LoadContext { destination, .. } => visit(Operand::Definition(destination)),
-            Self::StoreContext { source, .. } => visit(Operand::Use(source)),
+            | Self::LoadContext { destination, .. }
+            | Self::ReadPinned { destination, .. } => visit(Operand::Definition(destination)),
+            Self::StoreContext { source, .. } | Self::WritePinned { source, .. } => {
+                visit(Operand::Use(source))
+            }
+            Self::FlushPinned { .. } | Self::ReloadPinned { .. } => {}
             Self::Binary {
                 destination,
                 left,
@@ -391,6 +415,32 @@ impl fmt::Display for Instruction {
                 bits,
                 offset,
             } => write!(f, "store_context{bits} [context + 0x{offset:x}], {source}"),
+            Self::ReadPinned { destination, field } => write!(
+                f,
+                "{destination} = read_pinned{} {}",
+                field.slot.bits,
+                register_name(field.register)
+            ),
+            Self::WritePinned { source, field } => write!(
+                f,
+                "write_pinned{} {}, {source}",
+                field.slot.bits,
+                register_name(field.register)
+            ),
+            Self::FlushPinned { field } => write!(
+                f,
+                "flush_pinned{} [context + 0x{:x}], {}",
+                field.slot.bits,
+                field.slot.offset,
+                register_name(field.register)
+            ),
+            Self::ReloadPinned { field } => write!(
+                f,
+                "reload_pinned{} {}, [context + 0x{:x}]",
+                field.slot.bits,
+                register_name(field.register),
+                field.slot.offset
+            ),
             Self::Binary {
                 operation,
                 bits,
