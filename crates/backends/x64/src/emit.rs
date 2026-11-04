@@ -6,6 +6,7 @@ use iced_x86::{Code, Encoder, IcedError};
 use jit_gir::Condition;
 use jit_mir::{
     Allocation, Edit, Emitter, MachineFunction, PhysicalRegister, RegisterClass, RegisterSet,
+    SpillSlot,
 };
 use jit_rt::MemoryAccessCallbacks;
 
@@ -380,7 +381,6 @@ impl Assembler<'_> {
         self.flush()?;
 
         let jump = iced_x86::Instruction::with_branch(code, 0)?;
-
         self.length += self.encoder.encode(&jump, self.length as u64)?;
 
         Ok(self.length - 4)
@@ -427,12 +427,12 @@ impl Assembler<'_> {
         Ok(usize::from(register.number()))
     }
 
-    fn spill_offset(&self, slot: u32) -> Result<i32, AssemblyError> {
-        if slot as usize >= self.spill_count {
+    fn spill_offset(&self, slot: SpillSlot) -> Result<i32, AssemblyError> {
+        if slot.index() >= self.spill_count {
             return Err(AssemblyError("spill slot out of range".into()));
         }
 
-        Ok(self.spill_base + slot as i32 * 8)
+        Ok(self.spill_base + slot.index() as i32 * 8)
     }
 
     fn check_convention(&self, convention: CallingConvention) -> Result<(), AssemblyError> {
@@ -818,7 +818,7 @@ impl Emitter<Instruction> for Assembler<'_> {
         Ok(())
     }
 
-    fn emit_spill(&mut self, from: PhysicalRegister, slot: u32) -> Result<(), AssemblyError> {
+    fn emit_spill(&mut self, from: PhysicalRegister, slot: SpillSlot) -> Result<(), AssemblyError> {
         let from = self.register(from)?;
         let offset = self.spill_offset(slot)?;
 
@@ -827,7 +827,7 @@ impl Emitter<Instruction> for Assembler<'_> {
         Ok(())
     }
 
-    fn emit_reload(&mut self, slot: u32, to: PhysicalRegister) -> Result<(), AssemblyError> {
+    fn emit_reload(&mut self, slot: SpillSlot, to: PhysicalRegister) -> Result<(), AssemblyError> {
         let to = self.register(to)?;
         let offset = self.spill_offset(slot)?;
 

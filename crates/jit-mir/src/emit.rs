@@ -1,6 +1,8 @@
 use std::fmt;
 
-use crate::{Allocation, Edit, MachineFunction, MachineInstruction, Operand, PhysicalRegister};
+use crate::{
+    Allocation, Edit, MachineFunction, MachineInstruction, Operand, PhysicalRegister, SpillSlot,
+};
 
 pub trait Emitter<I: MachineInstruction> {
     type Error;
@@ -17,9 +19,9 @@ pub trait Emitter<I: MachineInstruction> {
         to: PhysicalRegister,
     ) -> Result<(), Self::Error>;
 
-    fn emit_spill(&mut self, from: PhysicalRegister, slot: u32) -> Result<(), Self::Error>;
+    fn emit_spill(&mut self, from: PhysicalRegister, slot: SpillSlot) -> Result<(), Self::Error>;
 
-    fn emit_reload(&mut self, slot: u32, to: PhysicalRegister) -> Result<(), Self::Error>;
+    fn emit_reload(&mut self, slot: SpillSlot, to: PhysicalRegister) -> Result<(), Self::Error>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
