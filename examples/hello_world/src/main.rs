@@ -3,6 +3,7 @@ use std::mem::offset_of;
 use jit_gir::{Effects, FunctionBuilder, GuestLayoutBuilder, HostFunctions, Type};
 
 #[repr(C)]
+#[derive(Default)]
 struct State {
     r0: u32,
 }
@@ -67,4 +68,14 @@ fn main() {
         machine.name,
         x64::disassemble(&code)
     );
+
+    let mut arena = jit_rt::CodeArena::new(code.len()).expect("cannot map code memory");
+    let entry = arena.allocate(&code).expect("cannot place hello_world");
+    let entry = unsafe { std::mem::transmute::<*const u8, x64::EntryPoint>(entry) };
+
+    let mut state = State::default();
+
+    unsafe { entry((&raw mut state).cast(), std::ptr::null()) };
+
+    println!("r0 = {}", state.r0);
 }

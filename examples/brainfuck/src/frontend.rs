@@ -10,9 +10,10 @@ use jit_gir::{
 pub const TAPE_SIZE: u32 = 65_536;
 
 #[repr(C)]
-struct Context {
+#[derive(Default)]
+pub struct Context {
     pointer: u32,
-    pc: u64,
+    pub pc: u64,
 }
 
 extern "C" fn write_byte(_: &mut Context, value: u32) {
