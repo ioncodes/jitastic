@@ -5,8 +5,10 @@ edition = "2024"
 
 [features]
 disasm = ["iced-x86/decoder", "iced-x86/intel"]
+verify-ir = ["jit-gir/verify-ir"]
 
 [dependencies]
 jit-gir = { path = "../../jit-gir" }
 jit-mir = { path = "../../jit-mir" }
+jit-rt = { path = "../../jit-rt" }
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "code_asm"] }

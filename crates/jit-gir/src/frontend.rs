@@ -1,4 +1,4 @@
-use crate::{FunctionBuilder, GuestLayout, HostFunctions};
+use crate::{FunctionBuilder, Guest};
 
 pub trait GuestMem {
     fn read(&self, address: u64, buffer: &mut [u8]) -> bool;
@@ -38,11 +38,10 @@ impl GuestMem for MemoryRegion<'_> {
 }
 
 pub trait Frontend {
+    type State;
     type Decoded;
 
-    fn layout(&self) -> &GuestLayout;
-
-    fn host_functions(&self) -> &HostFunctions;
+    fn guest(&self) -> &Guest;
 
     fn decode(&self, memory: &dyn GuestMem, address: u64) -> Option<Self::Decoded>;
 

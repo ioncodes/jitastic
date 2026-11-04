@@ -1,0 +1,309 @@
+use std::collections::HashMap;
+use std::mem::offset_of;
+
+use iced_x86::code_asm::*;
+use jit_mir::PhysicalRegister;
+use jit_rt::CodeArena;
+
+use crate::emit::{ALLOCATABLE_REGISTERS, GPR32, GPR64};
+use crate::{AssemblyError, CallingConvention, ContextSlot};
+
+const LINK_REGISTERS: [PhysicalRegister; 10] = [
+    PhysicalRegister::integer(0),
+    PhysicalRegister::integer(1),
+    PhysicalRegister::integer(2),
+    PhysicalRegister::integer(8),
+    PhysicalRegister::integer(9),
+    PhysicalRegister::integer(10),
+    PhysicalRegister::integer(6),
+    PhysicalRegister::integer(7),
+    PhysicalRegister::integer(5),
+    PhysicalRegister::integer(3),
+];
+
+const SUCCESSOR_PLACEHOLDER: u64 = 06969_6767_6969_6767;
+
+pub(crate) const FRAME_SIZE: i32 = 4088;
+
+pub(crate) const EXIT: u64 = 0;
+pub(crate) const CONTINUE: u64 = 1;
+
+pub(crate) type LinkTable = HashMap<u64, Link>;
+pub(crate) type LinkedEntry = *const u8;
+pub(crate) type RunEntry = unsafe extern "C" fn(*mut u8, *mut u8, *mut RunContext, LinkedEntry);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PinnedField {
+    pub slot: ContextSlot,
+    pub register: u8,
+    pub writeback: bool,
+}
+
+#[derive(Debug)]
+struct Stubs {
+    exit: Vec<u8>,
+    successor: Vec<u8>,
+    successor_target: usize,
+    exhausted: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Registers {
+    pub context: u8,
+    pub memory: u8,
+    pub run: u8,
+    pub budget: u8,
+    pub fields: Vec<PinnedField>,
+    pub allocatable: Vec<PhysicalRegister>,
+    stubs: Option<Stubs>,
+}
+
+impl Registers {
+    pub fn standalone() -> Self {
+        Self {
+            context: 15,
+            memory: 14,
+            run: 13,
+            budget: 12,
+            fields: Vec::new(),
+            allocatable: ALLOCATABLE_REGISTERS.to_vec(),
+            stubs: None,
+        }
+    }
+
+    pub fn linked() -> Result<Self, AssemblyError> {
+        let mut registers = Self {
+            context: 15,
+            memory: 14,
+            run: 13,
+            budget: 12,
+            fields: Vec::new(),
+            allocatable: LINK_REGISTERS.to_vec(),
+            stubs: None,
+        };
+
+        registers.stubs = Some(Stubs::new(&registers)?);
+
+        Ok(registers)
+    }
+
+    pub fn exit_stub(
+        &self,
+        bytes: &mut Vec<u8>,
+        next: Option<u64>,
+        exhausted: bool,
+    ) -> Result<(), AssemblyError> {
+        let Some(stubs) = &self.stubs else {
+            return Err(AssemblyError(
+                "exit stubs are only available for linked code".into(),
+            ));
+        };
+
+        if exhausted {
+            bytes.extend_from_slice(&stubs.exhausted);
+        }
+
+        match next {
+            Some(next) => {
+                let target = bytes.len() + stubs.successor_target;
+
+                bytes.extend_from_slice(&stubs.successor);
+                bytes[target..target + 8].copy_from_slice(&next.to_le_bytes());
+            }
+            None => bytes.extend_from_slice(&stubs.exit),
+        }
+
+        Ok(())
+    }
+}
+
+impl Stubs {
+    fn new(registers: &Registers) -> Result<Self, AssemblyError> {
+        let run = GPR64[usize::from(registers.run)];
+        let budget = GPR64[usize::from(registers.budget)];
+        let status = offset_of!(RunContext, status) as i32;
+        let exit = offset_of!(RunContext, exit) as i32;
+        let next = offset_of!(RunContext, next) as i32;
+
+        let mut code = CodeAssembler::new(64)?;
+
+        code.mov(qword_ptr(run + status), EXIT as i32)?;
+        code.jmp(qword_ptr(run + exit))?;
+
+        let exit_stub = code.assemble(0)?;
+
+        code.reset();
+        code.mov(r11, SUCCESSOR_PLACEHOLDER)?;
+        code.mov(qword_ptr(run + next), r11)?;
+        code.mov(qword_ptr(run + status), CONTINUE as i32)?;
+        code.jmp(qword_ptr(run + exit))?;
+
+        let successor = code.assemble(0)?;
+        let placeholder = SUCCESSOR_PLACEHOLDER.to_le_bytes();
+        let successor_target = successor
+            .windows(8)
+            .position(|window| window == placeholder)
+            .ok_or_else(|| AssemblyError("successor stub lost its target".into()))?;
+
+        code.reset();
+        code.inc(budget)?;
+
+        Ok(Self {
+            exit: exit_stub,
+            successor,
+            successor_target,
+            exhausted: code.assemble(0)?,
+        })
+    }
+}
+
+pub(crate) struct Link {
+    pub entry: LinkedEntry,
+    pub incoming: Vec<Patch>,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self {
+            entry: std::ptr::null(),
+            incoming: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Patch {
+    pub displacement: *const u8,
+    pub unresolved: *const u8,
+}
+
+impl Patch {
+    pub fn apply(self, arena: &CodeArena, target: *const u8) -> std::io::Result<()> {
+        let relative = target as i128 - (self.displacement as i128 + 4);
+        let relative = i32::try_from(relative)
+            .map_err(|_| std::io::Error::other("linked target is outside rel32 range"))?;
+
+        unsafe { arena.patch(self.displacement, &relative.to_le_bytes()) }
+    }
+}
+
+pub(crate) struct Relocation {
+    pub displacement: usize,
+    pub target: u64,
+    pub unresolved: usize,
+}
+
+pub(crate) struct LinkedCode {
+    pub bytes: Vec<u8>,
+    pub edges: Vec<Relocation>,
+}
+
+#[repr(C)]
+pub(crate) struct RunContext {
+    pub remaining: u64,
+    pub next: u64,
+    pub status: u64,
+    pub exit: *const u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunResult {
+    pub next: Option<u64>,
+    pub blocks: u64,
+}
+
+pub(crate) fn trampoline(
+    convention: CallingConvention,
+    registers: &Registers,
+) -> Result<(Vec<u8>, usize), AssemblyError> {
+    let remaining = offset_of!(RunContext, remaining) as i32;
+    let context = GPR64[usize::from(registers.context)];
+    let memory = GPR64[usize::from(registers.memory)];
+    let run = GPR64[usize::from(registers.run)];
+    let budget = GPR64[usize::from(registers.budget)];
+
+    let (saved, arguments): (&[AsmRegister64], [AsmRegister64; 4]) = match convention {
+        CallingConvention::Windows => (
+            &[rbx, rbp, rsi, rdi, r12, r13, r14, r15],
+            [rcx, rdx, r8, r9],
+        ),
+        CallingConvention::SystemV => (&[rbx, rbp, r12, r13, r14, r15], [rdi, rsi, rdx, rcx]),
+    };
+
+    let mut code = CodeAssembler::new(64)?;
+
+    for &register in saved {
+        code.push(register)?;
+    }
+
+    code.sub(rsp, FRAME_SIZE)?;
+    code.test(byte_ptr(rsp), 0)?;
+    code.mov(r11, arguments[3])?;
+    code.mov(context, arguments[0])?;
+    code.mov(memory, arguments[1])?;
+    code.mov(run, arguments[2])?;
+
+    for field in &registers.fields {
+        load_field(&mut code, registers.context, field)?;
+    }
+
+    code.mov(budget, qword_ptr(run + remaining))?;
+    code.jmp(r11)?;
+
+    let mut bytes = code.assemble(0)?;
+    let exit = bytes.len();
+
+    code.reset();
+
+    for field in &registers.fields {
+        if field.writeback {
+            store_field(&mut code, registers.context, field)?;
+        }
+    }
+
+    code.mov(qword_ptr(run + remaining), budget)?;
+    code.add(rsp, FRAME_SIZE)?;
+
+    for &register in saved.iter().rev() {
+        code.pop(register)?;
+    }
+
+    code.ret()?;
+    bytes.extend(code.assemble(0)?);
+
+    Ok((bytes, exit))
+}
+
+pub(crate) fn load_field(
+    code: &mut CodeAssembler,
+    context: u8,
+    field: &PinnedField,
+) -> Result<(), AssemblyError> {
+    let context = GPR64[usize::from(context)];
+    let register = usize::from(field.register);
+
+    match field.slot.bits {
+        32 => code.mov(GPR32[register], dword_ptr(context + field.slot.offset))?,
+        64 => code.mov(GPR64[register], qword_ptr(context + field.slot.offset))?,
+        _ => return Err(AssemblyError("unsupported pinned field width".into())),
+    }
+
+    Ok(())
+}
+
+pub(crate) fn store_field(
+    code: &mut CodeAssembler,
+    context: u8,
+    field: &PinnedField,
+) -> Result<(), AssemblyError> {
+    let context = GPR64[usize::from(context)];
+    let register = usize::from(field.register);
+
+    match field.slot.bits {
+        32 => code.mov(dword_ptr(context + field.slot.offset), GPR32[register])?,
+        64 => code.mov(qword_ptr(context + field.slot.offset), GPR64[register])?,
+        _ => return Err(AssemblyError("unsupported pinned field width".into())),
+    }
+
+    Ok(())
+}

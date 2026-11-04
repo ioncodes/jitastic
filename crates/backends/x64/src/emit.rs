@@ -3,12 +3,14 @@ use std::mem::offset_of;
 
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Encoder, IcedError};
-use jit_gir::{Condition, MemoryAccess, MemoryAccessCallbacks};
+use jit_gir::Condition;
 use jit_mir::{
     Allocation, Edit, Emitter, MachineFunction, PhysicalRegister, RegisterClass, RegisterSet,
 };
+use jit_rt::MemoryAccessCallbacks;
 
-use crate::{BinaryOperation, CallingConvention, Comparison, Instruction, Source};
+use crate::link::{self, LinkedCode, Registers, Relocation};
+use crate::{BinaryOperation, CallingConvention, Comparison, ContextSlot, Instruction, Source};
 
 pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 12] = [
     PhysicalRegister::integer(0),
@@ -25,7 +27,7 @@ pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 12] = [
     PhysicalRegister::integer(13),
 ];
 
-pub type EntryPoint = unsafe extern "C" fn(*mut u8, *const MemoryAccessCallbacks);
+pub type EntryPoint = unsafe extern "C" fn(*mut u8, *mut u8);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssemblyError(pub String);
@@ -48,11 +50,15 @@ const GPR8: [AsmRegister8; 16] = [
     al, cl, dl, bl, spl, bpl, sil, dil, r8b, r9b, r10b, r11b, r12b, r13b, r14b, r15b,
 ];
 
-const GPR32: [AsmRegister32; 16] = [
+const GPR16: [AsmRegister16; 16] = [
+    ax, cx, dx, bx, sp, bp, si, di, r8w, r9w, r10w, r11w, r12w, r13w, r14w, r15w,
+];
+
+pub(crate) const GPR32: [AsmRegister32; 16] = [
     eax, ecx, edx, ebx, esp, ebp, esi, edi, r8d, r9d, r10d, r11d, r12d, r13d, r14d, r15d,
 ];
 
-const GPR64: [AsmRegister64; 16] = [
+pub(crate) const GPR64: [AsmRegister64; 16] = [
     rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15,
 ];
 
@@ -78,18 +84,42 @@ struct Assembler<'a> {
     length: usize,
     fixups: Vec<usize>,
     convention: CallingConvention,
-    memory_access: Option<&'a MemoryAccess>,
+    registers: &'a Registers,
     spill_base: i32,
     spill_count: usize,
     remaining: usize,
+    linked: bool,
+    edges: Vec<(usize, u64, Option<ContextSlot>)>,
 }
 
 pub fn assemble(
     function: &MachineFunction<Instruction>,
     allocation: &Allocation,
     convention: CallingConvention,
-    memory_access: Option<&MemoryAccess>,
 ) -> Result<Vec<u8>, AssemblyError> {
+    let registers = Registers::standalone();
+    let code = assemble_inner(function, allocation, convention, None, &registers)?;
+
+    Ok(code.bytes)
+}
+
+pub(crate) fn assemble_linked(
+    function: &MachineFunction<Instruction>,
+    allocation: &Allocation,
+    convention: CallingConvention,
+    address: u64,
+    registers: &Registers,
+) -> Result<LinkedCode, AssemblyError> {
+    assemble_inner(function, allocation, convention, Some(address), registers)
+}
+
+fn assemble_inner(
+    function: &MachineFunction<Instruction>,
+    allocation: &Allocation,
+    convention: CallingConvention,
+    linked: Option<u64>,
+    registers: &Registers,
+) -> Result<LinkedCode, AssemblyError> {
     let spill_slots = allocation.spill_slots();
 
     if spill_slots.contains(&RegisterClass::Float) {
@@ -98,13 +128,14 @@ pub fn assemble(
         ));
     }
 
-    let mut used: RegisterSet = [PhysicalRegister::integer(14), PhysicalRegister::integer(15)]
+    let mut used: RegisterSet = [registers.context, registers.memory]
         .into_iter()
+        .map(PhysicalRegister::integer)
         .collect();
 
     for index in 0..allocation.instruction_count() {
         for &register in allocation.registers(index) {
-            if !ALLOCATABLE_REGISTERS.contains(&register) {
+            if !registers.allocatable.contains(&register) {
                 return Err(AssemblyError(
                     "allocation uses a reserved or unsupported register".into(),
                 ));
@@ -125,13 +156,16 @@ pub fn assemble(
         }
     }
 
-    let clobbers = convention.clobbers();
+    let saved: Vec<_> = if linked.is_none() {
+        let clobbers = convention.clobbers();
 
-    let saved: Vec<_> = used
-        .iter()
-        .filter(|&register| !clobbers.contains(register))
-        .map(|register| GPR64[usize::from(register.number())])
-        .collect();
+        used.iter()
+            .filter(|&register| !clobbers.contains(register))
+            .map(|register| GPR64[usize::from(register.number())])
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let spill_base = match convention {
         CallingConvention::Windows => 32,
@@ -139,10 +173,17 @@ pub fn assemble(
     };
 
     let spill_bytes = spill_slots.len() * 8;
+
+    if linked.is_some() && spill_base + spill_bytes > link::FRAME_SIZE as usize {
+        return Err(AssemblyError(
+            "linked spills exceed the shared frame".into(),
+        ));
+    }
+
     let pushed = saved.len() * 8;
     let frame = (spill_base + spill_bytes + pushed + 8).next_multiple_of(16) - pushed - 8;
 
-    if frame >= 4096 {
+    if linked.is_none() && frame >= 4096 {
         return Err(AssemblyError(
             "stack frames requiring stack probes are not supported yet".into(),
         ));
@@ -156,30 +197,45 @@ pub fn assemble(
         length: 0,
         fixups: Vec::new(),
         convention,
-        memory_access,
+        registers,
         spill_base: spill_base as i32,
         spill_count: spill_slots.len(),
         remaining: function.instructions.len(),
+        linked: linked.is_some(),
+        edges: Vec::new(),
     };
 
-    for &register in &saved {
-        assembler.code.push(register)?;
-    }
+    let budget_fixup = if linked.is_some() {
+        assembler
+            .code
+            .sub(GPR64[usize::from(registers.budget)], 1)?;
 
-    if frame != 0 {
-        assembler.code.sub(rsp, frame)?;
-    }
+        Some(assembler.branch(Code::Jb_rel32_64)?)
+    } else {
+        for &register in &saved {
+            assembler.code.push(register)?;
+        }
 
-    match convention {
-        CallingConvention::Windows => {
-            assembler.code.mov(r15, rcx)?;
-            assembler.code.mov(r14, rdx)?;
+        if frame != 0 {
+            assembler.code.sub(rsp, frame)?;
         }
-        CallingConvention::SystemV => {
-            assembler.code.mov(r15, rdi)?;
-            assembler.code.mov(r14, rsi)?;
+
+        let context = GPR64[usize::from(registers.context)];
+        let memory = GPR64[usize::from(registers.memory)];
+
+        match convention {
+            CallingConvention::Windows => {
+                assembler.code.mov(context, rcx)?;
+                assembler.code.mov(memory, rdx)?;
+            }
+            CallingConvention::SystemV => {
+                assembler.code.mov(context, rdi)?;
+                assembler.code.mov(memory, rsi)?;
+            }
         }
-    }
+
+        None
+    };
 
     jit_mir::emit(function, allocation, &mut assembler)
         .map_err(|error| AssemblyError(error.to_string()))?;
@@ -188,25 +244,104 @@ pub fn assemble(
 
     let epilogue = assembler.length;
 
-    if frame != 0 {
-        assembler.code.add(rsp, frame)?;
-    }
+    if linked.is_none() {
+        if frame != 0 {
+            assembler.code.add(rsp, frame)?;
+        }
 
-    for &register in saved.iter().rev() {
-        assembler.code.pop(register)?;
-    }
+        for &register in saved.iter().rev() {
+            assembler.code.pop(register)?;
+        }
 
-    assembler.code.ret()?;
-    assembler.flush()?;
+        assembler.code.ret()?;
+        assembler.flush()?;
+    }
 
     let mut bytes = assembler.encoder.take_buffer();
+    let returns = matches!(function.instructions.last(), Some(Instruction::Return));
 
-    for fixup in assembler.fixups {
-        let relative = (epilogue - (fixup + 4)) as i32;
-        bytes[fixup..fixup + 4].copy_from_slice(&relative.to_le_bytes());
+    if linked.is_some() && (!assembler.fixups.is_empty() || returns) {
+        registers.exit_stub(&mut bytes, None, false)?;
     }
 
-    Ok(bytes)
+    for fixup in assembler.fixups {
+        fix_relative(&mut bytes, fixup, epilogue)?;
+    }
+
+    if let (Some(fixup), Some(address)) = (budget_fixup, linked) {
+        let target = bytes.len();
+
+        registers.exit_stub(&mut bytes, Some(address), true)?;
+        fix_relative(&mut bytes, fixup, target)?;
+    }
+
+    let mut edges = Vec::with_capacity(assembler.edges.len());
+
+    for (displacement, target, pc) in assembler.edges {
+        let unresolved = bytes.len();
+
+        if linked.is_some() {
+            registers.exit_stub(&mut bytes, Some(target), false)?;
+            edges.push(Relocation {
+                displacement,
+                target,
+                unresolved,
+            });
+        } else {
+            let pc = pc.expect("standalone jumps were checked for a program counter");
+            let context = GPR64[usize::from(registers.context)];
+            let mut code = CodeAssembler::new(64)?;
+
+            match pc.bits {
+                32 => code.mov(dword_ptr(context + pc.offset), target as u32)?,
+                64 => {
+                    if let Ok(immediate) = i32::try_from(target as i64) {
+                        code.mov(qword_ptr(context + pc.offset), immediate)?;
+                    } else {
+                        code.mov(r11, target)?;
+                        code.mov(qword_ptr(context + pc.offset), r11)?;
+                    }
+                }
+                _ => return Err(AssemblyError("unsupported program counter width".into())),
+            }
+
+            bytes.extend(code.assemble(0)?);
+            bytes.push(0xe9);
+
+            let back = bytes.len();
+
+            bytes.extend([0; 4]);
+            fix_relative(&mut bytes, back, epilogue)?;
+        }
+
+        fix_relative(&mut bytes, displacement, unresolved)?;
+    }
+
+    Ok(LinkedCode { bytes, edges })
+}
+
+fn fix_relative(bytes: &mut [u8], displacement: usize, target: usize) -> Result<(), AssemblyError> {
+    let relative = i32::try_from(target as i64 - (displacement as i64 + 4))
+        .map_err(|_| AssemblyError("branch exceeds rel32 range".into()))?;
+
+    bytes[displacement..displacement + 4].copy_from_slice(&relative.to_le_bytes());
+
+    Ok(())
+}
+
+const fn jump_code(condition: Condition) -> Code {
+    match condition {
+        Condition::Eq => Code::Je_rel32_64,
+        Condition::Ne => Code::Jne_rel32_64,
+        Condition::Ult => Code::Jb_rel32_64,
+        Condition::Ule => Code::Jbe_rel32_64,
+        Condition::Ugt => Code::Ja_rel32_64,
+        Condition::Uge => Code::Jae_rel32_64,
+        Condition::Slt => Code::Jl_rel32_64,
+        Condition::Sle => Code::Jle_rel32_64,
+        Condition::Sgt => Code::Jg_rel32_64,
+        Condition::Sge => Code::Jge_rel32_64,
+    }
 }
 
 impl Assembler<'_> {
@@ -220,19 +355,49 @@ impl Assembler<'_> {
         Ok(())
     }
 
-    fn jump_to_epilogue(&mut self, code: Code) -> Result<(), AssemblyError> {
+    fn branch(&mut self, code: Code) -> Result<usize, AssemblyError> {
         self.flush()?;
 
         let jump = iced_x86::Instruction::with_branch(code, 0)?;
 
         self.length += self.encoder.encode(&jump, self.length as u64)?;
-        self.fixups.push(self.length - 4);
+
+        Ok(self.length - 4)
+    }
+
+    fn jump_to_epilogue(&mut self, code: Code) -> Result<(), AssemblyError> {
+        let fixup = self.branch(code)?;
+        self.fixups.push(fixup);
 
         Ok(())
     }
 
+    fn jump(
+        &mut self,
+        code: Code,
+        target: u64,
+        pc: Option<ContextSlot>,
+    ) -> Result<(), AssemblyError> {
+        if !self.linked && pc.is_none() {
+            return Err(AssemblyError("jump requires a program counter slot".into()));
+        }
+
+        let displacement = self.branch(code)?;
+        self.edges.push((displacement, target, pc));
+
+        Ok(())
+    }
+
+    fn context(&self) -> AsmRegister64 {
+        GPR64[usize::from(self.registers.context)]
+    }
+
+    fn memory(&self) -> AsmRegister64 {
+        GPR64[usize::from(self.registers.memory)]
+    }
+
     fn register(&self, register: PhysicalRegister) -> Result<usize, AssemblyError> {
-        if !ALLOCATABLE_REGISTERS.contains(&register) {
+        if !self.registers.allocatable.contains(&register) {
             return Err(AssemblyError(
                 "reserved or unsupported physical register".into(),
             ));
@@ -297,7 +462,7 @@ impl Assembler<'_> {
         Ok(())
     }
 
-    fn memory_access(
+    fn call_memory(
         &mut self,
         size: u32,
         convention: CallingConvention,
@@ -309,18 +474,14 @@ impl Assembler<'_> {
             return Err(AssemblyError("invalid memory access size".into()));
         }
 
-        match self.memory_access {
-            Some(MemoryAccess::Callbacks(_)) => {
-                let user = offset_of!(MemoryAccessCallbacks, user_context) as i32;
-                let first = usize::from(convention.argument_register(0).unwrap().number());
-                let third = usize::from(convention.argument_register(2).unwrap().number());
+        let memory = self.memory();
+        let user = offset_of!(MemoryAccessCallbacks, user_context) as i32;
+        let first = usize::from(convention.argument_register(0).unwrap().number());
+        let third = usize::from(convention.argument_register(2).unwrap().number());
 
-                self.code.mov(GPR64[first], qword_ptr(r14 + user))?;
-                self.code.mov(GPR32[third], size)?;
-                self.code.call(qword_ptr(r14 + callback as i32))?;
-            }
-            None => return Err(AssemblyError("memory access is not configured".into())),
-        }
+        self.code.mov(GPR64[first], qword_ptr(memory + user))?;
+        self.code.mov(GPR32[third], size)?;
+        self.code.call(qword_ptr(memory + callback as i32))?;
 
         Ok(())
     }
@@ -337,6 +498,8 @@ impl Emitter<Instruction> for Assembler<'_> {
         self.remaining -= 1;
 
         let register = |index: usize| usize::from(registers[index].number());
+        let context = self.context();
+        let memory = self.memory();
 
         match *instruction {
             Instruction::Constant { bits, value, .. } => {
@@ -347,7 +510,7 @@ impl Emitter<Instruction> for Assembler<'_> {
                 self.constant(register(0), value)?;
             }
             Instruction::ContextAddress { .. } => {
-                self.code.mov(GPR64[register(0)], r15)?;
+                self.code.mov(GPR64[register(0)], context)?;
             }
             Instruction::LoadContext { bits, offset, .. } => {
                 let destination = register(0);
@@ -355,9 +518,13 @@ impl Emitter<Instruction> for Assembler<'_> {
                 match bits {
                     8 => self
                         .code
-                        .movzx(GPR32[destination], byte_ptr(r15 + offset))?,
-                    32 => self.code.mov(GPR32[destination], dword_ptr(r15 + offset))?,
-                    64 => self.code.mov(GPR64[destination], qword_ptr(r15 + offset))?,
+                        .movzx(GPR32[destination], byte_ptr(context + offset))?,
+                    32 => self
+                        .code
+                        .mov(GPR32[destination], dword_ptr(context + offset))?,
+                    64 => self
+                        .code
+                        .mov(GPR64[destination], qword_ptr(context + offset))?,
                     _ => return Err(AssemblyError("unsupported context load width".into())),
                 }
             }
@@ -365,10 +532,24 @@ impl Emitter<Instruction> for Assembler<'_> {
                 let source = register(0);
 
                 match bits {
-                    8 => self.code.mov(byte_ptr(r15 + offset), GPR8[source])?,
-                    32 => self.code.mov(dword_ptr(r15 + offset), GPR32[source])?,
-                    64 => self.code.mov(qword_ptr(r15 + offset), GPR64[source])?,
+                    8 => self.code.mov(byte_ptr(context + offset), GPR8[source])?,
+                    32 => self.code.mov(dword_ptr(context + offset), GPR32[source])?,
+                    64 => self.code.mov(qword_ptr(context + offset), GPR64[source])?,
                     _ => return Err(AssemblyError("unsupported context store width".into())),
+                }
+            }
+            Instruction::Binary {
+                operation: BinaryOperation::And,
+                bits: 32 | 64,
+                right: Source::Immediate(immediate @ (0xff | 0xffff)),
+                ..
+            } => {
+                let destination = register(registers.len() - 1);
+
+                if immediate == 0xff {
+                    self.code.movzx(GPR32[destination], GPR8[destination])?;
+                } else {
+                    self.code.movzx(GPR32[destination], GPR16[destination])?;
                 }
             }
             Instruction::Binary {
@@ -454,21 +635,66 @@ impl Emitter<Instruction> for Assembler<'_> {
                     }
                 });
             }
+            Instruction::LoadMemory { size, bits, .. }
+            | Instruction::LoadDirect { size, bits, .. }
+                if !matches!(bits, 32 | 64) || size * 8 > bits =>
+            {
+                return Err(AssemblyError("invalid memory load width".into()));
+            }
             Instruction::LoadMemory {
-                size,
-                bits,
-                convention,
-                ..
+                size, convention, ..
             } => {
-                if !matches!(bits, 32 | 64) || size * 8 > bits {
-                    return Err(AssemblyError("invalid memory load width".into()));
-                }
-
-                self.memory_access(size, convention, offset_of!(MemoryAccessCallbacks, read))?;
+                let read = offset_of!(MemoryAccessCallbacks, read);
+                self.call_memory(size, convention, read)?;
             }
             Instruction::StoreMemory {
                 size, convention, ..
-            } => self.memory_access(size, convention, offset_of!(MemoryAccessCallbacks, write))?,
+            } => {
+                let write = offset_of!(MemoryAccessCallbacks, write);
+                self.call_memory(size, convention, write)?;
+            }
+            Instruction::LoadDirect { size, .. } => {
+                let address = GPR64[register(0)];
+                let destination = register(1);
+
+                match size {
+                    1 => self
+                        .code
+                        .movzx(GPR32[destination], byte_ptr(memory + address))?,
+                    2 => self
+                        .code
+                        .movzx(GPR32[destination], word_ptr(memory + address))?,
+                    4 => self
+                        .code
+                        .mov(GPR32[destination], dword_ptr(memory + address))?,
+                    8 => self
+                        .code
+                        .mov(GPR64[destination], qword_ptr(memory + address))?,
+                    _ => return Err(AssemblyError("invalid memory access size".into())),
+                }
+            }
+            Instruction::StoreDirect { size, .. } => {
+                let address = GPR64[register(0)];
+                let value = register(1);
+
+                match size {
+                    1 => self.code.mov(byte_ptr(memory + address), GPR8[value])?,
+                    2 => self.code.mov(word_ptr(memory + address), GPR16[value])?,
+                    4 => self.code.mov(dword_ptr(memory + address), GPR32[value])?,
+                    8 => self.code.mov(qword_ptr(memory + address), GPR64[value])?,
+                    _ => return Err(AssemblyError("invalid memory access size".into())),
+                }
+            }
+            Instruction::ByteSwap { size, .. } => {
+                let destination = register(1);
+
+                match size {
+                    2 => self.code.rol(GPR16[destination], 8i32)?,
+                    4 => self.code.bswap(GPR32[destination])?,
+                    8 => self.code.bswap(GPR64[destination])?,
+                    _ => return Err(AssemblyError("invalid byte swap size".into())),
+                }
+            }
             Instruction::Call {
                 address,
                 return_bits,
@@ -490,19 +716,41 @@ impl Emitter<Instruction> for Assembler<'_> {
             }
             Instruction::ReturnIf { condition } => {
                 self.compare(&condition, registers)?;
+                self.jump_to_epilogue(jump_code(condition.condition))?;
+            }
+            Instruction::JumpIf {
+                condition,
+                target,
+                pc,
+            } => {
+                self.compare(&condition, registers)?;
+                self.jump(jump_code(condition.condition), target, pc)?;
+            }
+            Instruction::JumpIfMemory {
+                size,
+                condition,
+                target,
+                pc,
+                ..
+            } => {
+                let address = GPR64[register(0)];
 
-                self.jump_to_epilogue(match condition.condition {
-                    Condition::Eq => Code::Je_rel32_64,
-                    Condition::Ne => Code::Jne_rel32_64,
-                    Condition::Ult => Code::Jb_rel32_64,
-                    Condition::Ule => Code::Jbe_rel32_64,
-                    Condition::Ugt => Code::Ja_rel32_64,
-                    Condition::Uge => Code::Jae_rel32_64,
-                    Condition::Slt => Code::Jl_rel32_64,
-                    Condition::Sle => Code::Jle_rel32_64,
-                    Condition::Sgt => Code::Jg_rel32_64,
-                    Condition::Sge => Code::Jge_rel32_64,
-                })?;
+                if !matches!(condition, Condition::Eq | Condition::Ne) {
+                    return Err(AssemblyError("unsupported memory comparison".into()));
+                }
+
+                match size {
+                    1 => self.code.cmp(byte_ptr(memory + address), 0)?,
+                    2 => self.code.cmp(word_ptr(memory + address), 0)?,
+                    4 => self.code.cmp(dword_ptr(memory + address), 0)?,
+                    8 => self.code.cmp(qword_ptr(memory + address), 0)?,
+                    _ => return Err(AssemblyError("invalid memory comparison size".into())),
+                }
+
+                self.jump(jump_code(condition), target, pc)?;
+            }
+            Instruction::Jump { target, pc } => {
+                self.jump(Code::Jmp_rel32_64, target, pc)?;
             }
             Instruction::Return => {
                 if self.remaining != 0 {

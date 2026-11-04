@@ -4,11 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-verify-ir = ["jit-gir/verify-ir"]
+verify-ir = ["jit-gir/verify-ir", "x64/verify-ir"]
 dump = ["x64/disasm"]
 
 [dependencies]
 jit-gir = { path = "../../crates/jit-gir" }
 x64 = { path = "../../crates/backends/x64" }
-jit-mir = { path = "../../crates/jit-mir" }
 jit-rt = { path = "../../crates/jit-rt" }

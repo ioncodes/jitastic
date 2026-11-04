@@ -27,6 +27,8 @@ pub enum Opcode {
     Call,
     ExitIf,
     Exit,
+    JumpIf,
+    Jump,
 }
 
 impl Opcode {
@@ -52,7 +54,17 @@ impl Opcode {
             Opcode::Call => "call",
             Opcode::ExitIf => "exit_if",
             Opcode::Exit => "exit",
+            Opcode::JumpIf => "jump_if",
+            Opcode::Jump => "jump",
         }
+    }
+
+    pub const fn is_pure(self) -> bool {
+        self.is_binary()
+            || matches!(
+                self,
+                Opcode::Iconst | Opcode::GetState | Opcode::Bnot | Opcode::Icmp | Opcode::Select
+            )
     }
 
     pub const fn is_binary(self) -> bool {
@@ -79,8 +91,8 @@ impl Opcode {
 
     pub const fn num_args(self) -> usize {
         match self {
-            Opcode::Iconst | Opcode::GetState | Opcode::Call | Opcode::Exit => 0,
-            Opcode::SetState | Opcode::Bnot | Opcode::Load | Opcode::ExitIf => 1,
+            Opcode::Iconst | Opcode::GetState | Opcode::Call | Opcode::Exit | Opcode::Jump => 0,
+            Opcode::SetState | Opcode::Bnot | Opcode::Load | Opcode::ExitIf | Opcode::JumpIf => 1,
             Opcode::Iadd
             | Opcode::Isub
             | Opcode::Band
@@ -274,6 +286,13 @@ pub struct Call {
     pub arguments: Range<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Simplified {
+    Value(Value),
+    Const(u64),
+    Operands(Value, Value),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Function {
     pub name: String,
@@ -309,11 +328,101 @@ impl Function {
     pub fn is_terminated(&self) -> bool {
         self.instructions
             .last()
-            .is_some_and(|instruction| instruction.opcode == Opcode::Exit)
+            .is_some_and(|instruction| matches!(instruction.opcode, Opcode::Exit | Opcode::Jump))
     }
 
     pub fn instruction(&self, value: Value) -> &Instruction {
         &self.instructions[value.index()]
+    }
+
+    pub fn push(&mut self, opcode: Opcode, ty: Type, args: [Value; 2], imm: u32) -> Value {
+        let index = u32::try_from(self.instructions.len()).expect("too many instructions");
+
+        assert_ne!(
+            index,
+            Value::NONE.0,
+            "instruction index reserved for Value::NONE"
+        );
+
+        self.instructions.push(Instruction {
+            opcode,
+            ty,
+            args,
+            imm,
+        });
+
+        Value(index)
+    }
+
+    pub fn push_const(&mut self, ty: Type, value: u64) -> Value {
+        let value = value & ty.mask();
+
+        let imm = match ty {
+            Type::I64 => {
+                let index = u32::try_from(self.consts.len()).expect("too many constants");
+                self.consts.push(value);
+                index
+            }
+            _ => value as u32,
+        };
+
+        self.push(Opcode::Iconst, ty, [Value::NONE; 2], imm)
+    }
+
+    pub fn push_target(&mut self, target: u64) -> u32 {
+        let index = u32::try_from(self.consts.len()).expect("too many constants");
+        self.consts.push(target);
+
+        index
+    }
+
+    pub fn jump_target(&self, instruction: &Instruction) -> Option<u64> {
+        if !matches!(instruction.opcode, Opcode::Jump | Opcode::JumpIf) {
+            return None;
+        }
+
+        self.consts.get(instruction.imm as usize).copied()
+    }
+
+    pub fn simplify_binary(&self, opcode: Opcode, a: Value, b: Value) -> Simplified {
+        let ty = self.value_type(a);
+        let bits = ty.bits();
+        let (ca, cb) = (self.const_value(a), self.const_value(b));
+
+        if let (Some(x), Some(y)) = (ca, cb) {
+            let result = opcode.eval(x, y, bits).expect("expected binary opcode");
+
+            return Simplified::Const(result);
+        }
+
+        let (a, b, cb) = if ca.is_some() && opcode.is_commutative() {
+            (b, a, ca)
+        } else {
+            (a, b, cb)
+        };
+
+        match (opcode, cb) {
+            (Opcode::Iadd | Opcode::Isub | Opcode::Bor | Opcode::Bxor, Some(0)) => {
+                return Simplified::Value(a);
+            }
+            (opcode, Some(n)) if opcode.is_shift() && n % u64::from(bits) == 0 => {
+                return Simplified::Value(a);
+            }
+            (Opcode::Band, Some(0)) => return Simplified::Value(b),
+            (Opcode::Band, Some(mask)) if mask == ty.mask() => return Simplified::Value(a),
+            (Opcode::Bor, Some(mask)) if mask == ty.mask() => return Simplified::Value(b),
+            _ => {}
+        }
+
+        if a == b {
+            match opcode {
+                Opcode::Band | Opcode::Bor => return Simplified::Value(a),
+                Opcode::Isub | Opcode::Bxor => return Simplified::Const(0),
+                _ => {}
+            }
+        }
+
+        Simplified::Operands(a, b)
     }
 
     pub fn value_type(&self, value: Value) -> Type {
@@ -408,6 +517,16 @@ impl Function {
                 out.write_char(')')
             }
             Opcode::Exit => Ok(()),
+            Opcode::Jump | Opcode::JumpIf => {
+                if opcode == Opcode::JumpIf {
+                    write!(out, " {a},")?;
+                }
+
+                match self.consts.get(imm as usize) {
+                    Some(target) => write!(out, " 0x{target:x}"),
+                    None => write!(out, " <invalid target {imm}>"),
+                }
+            }
         }
     }
 }

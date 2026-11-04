@@ -118,6 +118,12 @@ impl fmt::Display for Comparison {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextSlot {
+    pub offset: i32,
+    pub bits: u32,
+}
+
 #[derive(Clone, Debug)]
 pub enum Instruction {
     Constant {
@@ -169,6 +175,22 @@ pub enum Instruction {
         size: u32,
         convention: CallingConvention,
     },
+    LoadDirect {
+        destination: VirtualRegister,
+        address: VirtualRegister,
+        size: u32,
+        bits: u32,
+    },
+    StoreDirect {
+        address: VirtualRegister,
+        value: VirtualRegister,
+        size: u32,
+    },
+    ByteSwap {
+        destination: VirtualRegister,
+        source: VirtualRegister,
+        size: u32,
+    },
     Call {
         name: &'static str,
         address: usize,
@@ -181,6 +203,22 @@ pub enum Instruction {
         condition: Comparison,
     },
     Return,
+    JumpIf {
+        condition: Comparison,
+        target: u64,
+        pc: Option<ContextSlot>,
+    },
+    JumpIfMemory {
+        address: VirtualRegister,
+        size: u32,
+        condition: Condition,
+        target: u64,
+        pc: Option<ContextSlot>,
+    },
+    Jump {
+        target: u64,
+        pc: Option<ContextSlot>,
+    },
 }
 
 impl MachineInstruction for Instruction {
@@ -260,6 +298,29 @@ impl MachineInstruction for Instruction {
                     physical: convention.argument_register(3).unwrap(),
                 });
             }
+            Self::LoadDirect {
+                destination,
+                address,
+                ..
+            } => {
+                visit(Operand::Use(address));
+                visit(Operand::Definition(destination));
+            }
+            Self::StoreDirect { address, value, .. } => {
+                visit(Operand::Use(address));
+                visit(Operand::Use(value));
+            }
+            Self::ByteSwap {
+                destination,
+                source,
+                ..
+            } => {
+                visit(Operand::Use(source));
+                visit(Operand::Reuse {
+                    register: destination,
+                    input: 0,
+                });
+            }
             Self::Call {
                 ref arguments,
                 destination,
@@ -281,10 +342,11 @@ impl MachineInstruction for Instruction {
                     });
                 }
             }
-            Self::ReturnIf { condition } => {
+            Self::ReturnIf { condition } | Self::JumpIf { condition, .. } => {
                 condition.operands(&mut visit);
             }
-            Self::Return => {}
+            Self::JumpIfMemory { address, .. } => visit(Operand::Use(address)),
+            Self::Return | Self::Jump { .. } => {}
         }
     }
 
@@ -376,6 +438,25 @@ impl fmt::Display for Instruction {
                 register_name(convention.argument_register(1).unwrap()),
                 register_name(convention.argument_register(3).unwrap())
             ),
+            Self::LoadDirect {
+                destination,
+                address,
+                size,
+                bits,
+            } => write!(
+                f,
+                "{destination} = load{bits} [memory + {address}], size {size}"
+            ),
+            Self::StoreDirect {
+                address,
+                value,
+                size,
+            } => write!(f, "store [memory + {address}], {value}, size {size}"),
+            Self::ByteSwap {
+                destination,
+                source,
+                size,
+            } => write!(f, "{destination} = bswap{} {source}", size * 8),
             Self::Call {
                 name,
                 arguments,
@@ -404,6 +485,20 @@ impl fmt::Display for Instruction {
             }
             Self::ReturnIf { condition } => write!(f, "ret_if {condition}"),
             Self::Return => write!(f, "ret"),
+            Self::JumpIf {
+                condition, target, ..
+            } => write!(f, "jump_if {condition}, 0x{target:x}"),
+            Self::JumpIfMemory {
+                address,
+                size,
+                condition,
+                target,
+                ..
+            } => write!(
+                f,
+                "jump_if_memory.{size} [memory + {address}] {condition} 0, 0x{target:x}"
+            ),
+            Self::Jump { target, .. } => write!(f, "jump 0x{target:x}"),
         }
     }
 }

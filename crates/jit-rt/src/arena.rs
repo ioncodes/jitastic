@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::io;
 
 use crate::os;
@@ -7,7 +8,7 @@ const CODE_ALIGNMENT: usize = 16;
 pub struct CodeArena {
     mapping: os::Mapping,
     capacity: usize,
-    used: usize,
+    used: Cell<usize>,
     page_size: usize,
 }
 
@@ -20,12 +21,12 @@ impl CodeArena {
         Ok(Self {
             mapping,
             capacity,
-            used: 0,
+            used: Cell::new(0),
             page_size,
         })
     }
 
-    pub fn allocate(&mut self, code: &[u8]) -> io::Result<*const u8> {
+    pub fn allocate(&self, code: &[u8]) -> io::Result<*const u8> {
         if code.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -33,7 +34,7 @@ impl CodeArena {
             ));
         }
 
-        let start = self.used.next_multiple_of(CODE_ALIGNMENT);
+        let start = self.used.get().next_multiple_of(CODE_ALIGNMENT);
 
         if code.len() > self.capacity - start {
             return Err(io::Error::new(
@@ -42,24 +43,44 @@ impl CodeArena {
             ));
         }
 
-        let end = start + code.len();
+        unsafe { self.write(start, code)? };
+        self.used.set(start + code.len());
+
+        Ok(unsafe { self.mapping.executable.as_ptr().add(start) })
+    }
+
+    pub unsafe fn patch(&self, address: *const u8, bytes: &[u8]) -> io::Result<()> {
+        let start = (address as usize)
+            .checked_sub(self.mapping.executable.as_ptr() as usize)
+            .ok_or_else(|| io::Error::other("patch address is outside the code arena"))?;
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("patch exceeds allocated code"))?;
+
+        if end > self.used.get() {
+            return Err(io::Error::other("patch exceeds allocated code"));
+        }
+
+        if bytes.is_empty() {
+            return Ok(());
+        }
+
+        unsafe { self.write(start, bytes) }
+    }
+
+    unsafe fn write(&self, start: usize, bytes: &[u8]) -> io::Result<()> {
+        let end = start + bytes.len();
         let first_page = start - start % self.page_size;
         let pages = end.next_multiple_of(self.page_size) - first_page;
 
-        let target = unsafe {
+        unsafe {
             let writable = self.mapping.writable.as_ptr();
             let executable = self.mapping.executable.as_ptr();
 
             os::begin_write(writable.add(first_page), pages)?;
-            std::ptr::copy_nonoverlapping(code.as_ptr(), writable.add(start), code.len());
-            os::finish_write(executable.add(first_page), pages)?;
-
-            executable.add(start)
-        };
-
-        self.used = end;
-
-        Ok(target)
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), writable.add(start), bytes.len());
+            os::finish_write(executable.add(first_page), pages)
+        }
     }
 }
 

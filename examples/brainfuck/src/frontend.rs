@@ -3,8 +3,8 @@ use std::io::{Read, Write};
 use std::mem::offset_of;
 
 use jit_gir::{
-    Condition, Effects, Frontend, FunctionBuilder, GuestLayout, GuestLayoutBuilder, GuestMem,
-    HostFunctionId, HostFunctions, Opcode, Slot, Type,
+    Condition, Effects, Endian, Frontend, FunctionBuilder, Guest, GuestLayoutBuilder, GuestMem,
+    GuestMemory, HostFunctionId, HostFunctions, Opcode, Slot, Type,
 };
 
 pub const TAPE_SIZE: u32 = 65_536;
@@ -40,10 +40,10 @@ pub enum Command {
 
 pub struct BrainfuckFrontend {
     targets: HashMap<u64, u64>,
-    layout: GuestLayout,
-    host_functions: HostFunctions,
+    guest: Guest,
     pointer: Slot,
     pc: Slot,
+    end: u64,
     write_byte: HostFunctionId,
     read_byte: HostFunctionId,
 }
@@ -92,27 +92,44 @@ impl BrainfuckFrontend {
             effects,
         );
 
-        Ok(Self {
-            targets,
+        let guest = Guest {
             layout: layout.build(),
             host_functions,
+            memory: Some(GuestMemory {
+                endian: Endian::Little,
+                address_bits: TAPE_SIZE.trailing_zeros() as u8,
+            }),
+            program_counter: Some(pc),
+        };
+
+        Ok(Self {
+            targets,
+            guest,
             pointer,
             pc,
+            end: program.len() as u64,
             write_byte,
             read_byte,
         })
     }
+
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    fn exit_at(&self, builder: &mut FunctionBuilder, address: u64) {
+        let pc = builder.iconst(Type::I64, address);
+        builder.set_state(self.pc, pc);
+        builder.exit();
+    }
 }
 
 impl Frontend for BrainfuckFrontend {
+    type State = Context;
     type Decoded = Command;
 
-    fn layout(&self) -> &GuestLayout {
-        &self.layout
-    }
-
-    fn host_functions(&self) -> &HostFunctions {
-        &self.host_functions
+    fn guest(&self) -> &Guest {
+        &self.guest
     }
 
     fn decode(&self, memory: &dyn GuestMem, address: u64) -> Option<Command> {
@@ -190,19 +207,34 @@ impl Frontend for BrainfuckFrontend {
                 let cell = builder.load(Type::I32, 1, pointer);
                 let zero = builder.iconst(Type::I32, 0);
                 let taken = builder.icmp(condition, cell, zero);
-                let target = builder.iconst(Type::I64, target);
-                let fallthrough = builder.iconst(Type::I64, address + 1);
-                let next = builder.select(taken, target, fallthrough);
-                builder.comment(next, "Next command selected by the current cell");
-                builder.set_state(self.pc, next);
-                builder.exit();
+                builder.comment(taken, "Whether the loop branch is taken");
+                let fallthrough = address + 1;
+
+                if target >= self.end {
+                    let pc = builder.iconst(Type::I64, target);
+                    builder.set_state(self.pc, pc);
+                    builder.exit_if(taken);
+
+                    if fallthrough >= self.end {
+                        self.exit_at(builder, fallthrough);
+                    } else {
+                        builder.jump(fallthrough);
+                    }
+                } else if fallthrough >= self.end {
+                    builder.jump_if(taken, target);
+                    self.exit_at(builder, fallthrough);
+                } else {
+                    builder.branch(taken, target, fallthrough);
+                }
             }
         }
     }
 
     fn finish_block(&self, builder: &mut FunctionBuilder, next_address: u64) {
-        let next = builder.iconst(Type::I64, next_address);
-        builder.set_state(self.pc, next);
-        builder.exit();
+        if next_address >= self.end {
+            self.exit_at(builder, next_address);
+        } else {
+            builder.jump(next_address);
+        }
     }
 }

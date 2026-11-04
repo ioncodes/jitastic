@@ -1,4 +1,4 @@
-use crate::{Frontend, Function, FunctionBuilder, GuestMem};
+use crate::{Frontend, Function, FunctionBuilder, GuestMem, Optimizations};
 
 #[derive(Debug)]
 pub struct Block<'a> {
@@ -14,18 +14,23 @@ pub struct BlockBuilder<'a, F: Frontend> {
 }
 
 impl<'a, F: Frontend> BlockBuilder<'a, F> {
-    pub fn new(frontend: &'a F, max_instructions: usize) -> Self {
+    pub fn new(frontend: &'a F, max_instructions: usize, optimizations: Optimizations) -> Self {
         assert!(max_instructions > 0, "instruction limit must be positive");
 
         Self {
             frontend,
-            builder: FunctionBuilder::new(frontend.layout(), frontend.host_functions()),
+            builder: FunctionBuilder::new(frontend.guest(), optimizations),
             max_instructions,
         }
     }
 
     pub fn build(&mut self, memory: &dyn GuestMem, entry_address: u64) -> Option<Block<'_>> {
         self.builder.reset();
+
+        if self.builder.optimizations().known_pc {
+            self.builder.assume_program_counter(entry_address);
+        }
+
         self.frontend.begin_block(&mut self.builder, entry_address);
 
         let mut address = entry_address;
@@ -76,16 +81,12 @@ impl<'a, F: Frontend> BlockBuilder<'a, F> {
 
         assert!(
             self.builder.is_terminated(),
-            "frontend must finish the block with exit"
+            "frontend must finish the block with exit or jump"
         );
 
         #[cfg(feature = "verify-ir")]
-        crate::verify(
-            self.builder.function(),
-            self.frontend.layout(),
-            self.frontend.host_functions(),
-        )
-        .expect("frontend produced invalid GIR");
+        crate::verify(self.builder.function(), self.frontend.guest())
+            .expect("frontend produced invalid GIR");
 
         Some(Block {
             function: self.builder.function(),

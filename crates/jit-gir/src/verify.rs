@@ -1,6 +1,8 @@
 use std::fmt;
 
-use crate::{Condition, Function, GuestLayout, HostFunctions, Instruction, Opcode, SlotSet, Type};
+use crate::{
+    Condition, Function, Guest, GuestLayout, HostFunctions, Instruction, Opcode, SlotSet, Type,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyError {
@@ -26,11 +28,10 @@ macro_rules! bail {
     };
 }
 
-pub fn verify(
-    function: &Function,
-    layout: &GuestLayout,
-    host: &HostFunctions,
-) -> Result<(), VerifyError> {
+pub fn verify(function: &Function, guest: &Guest) -> Result<(), VerifyError> {
+    let layout = &guest.layout;
+    let host = &guest.host_functions;
+
     check_limits(function, layout).map_err(|message| VerifyError {
         instruction: 0,
         message,
@@ -41,7 +42,7 @@ pub fn verify(
     if !function.is_terminated() {
         return Err(VerifyError {
             instruction: last as u32,
-            message: "function does not end in exit".into(),
+            message: "function does not end in exit or jump".into(),
         });
     }
 
@@ -248,7 +249,22 @@ fn check_instruction(
                 stored.clear();
             }
         }
-        Opcode::Exit if index != last => bail!("exit is not the last instruction"),
+        Opcode::Exit | Opcode::Jump if index != last => {
+            bail!("{opcode} is not the last instruction")
+        }
+        Opcode::JumpIf | Opcode::Jump => {
+            if function.jump_target(instruction).is_none() {
+                bail!("jump target index out of range");
+            }
+
+            if instruction.ty != Type::Void {
+                bail!("{opcode} cannot produce a value");
+            }
+
+            if opcode == Opcode::JumpIf && ty(0) != Type::Bool {
+                bail!("jump_if condition must be boolean");
+            }
+        }
         Opcode::ExitIf | Opcode::Exit => {
             if instruction.imm != 0 {
                 bail!("{opcode} has an unexpected immediate");

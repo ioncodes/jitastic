@@ -1,11 +1,12 @@
 use std::fmt;
 
 use jit_gir::{
-    Condition, Function, GuestLayout, HostFunctions, InstructionId, Opcode, Type, Value,
+    Condition, Endian, Function, Guest, InstructionId, Opcode, Optimizations, Slot, Type, Value,
 };
 use jit_mir::{MachineFunction, RegisterClass, VirtualRegister};
+use jit_rt::MemoryAccess;
 
-use crate::{BinaryOperation, CallingConvention, Comparison, Instruction, Source};
+use crate::{BinaryOperation, CallingConvention, Comparison, ContextSlot, Instruction, Source};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LowerError {
@@ -27,41 +28,104 @@ impl std::error::Error for LowerError {}
 
 pub struct Lowerer {
     convention: CallingConvention,
+    access: MemoryAccess,
+    optimizations: Optimizations,
     function: MachineFunction<Instruction>,
     values: Vec<Option<VirtualRegister>>,
+    live: Vec<bool>,
+    pc: Option<ContextSlot>,
     current: usize,
 }
 
 impl Default for Lowerer {
     fn default() -> Self {
-        Self::new(CallingConvention::native())
+        Self::new(
+            CallingConvention::native(),
+            MemoryAccess::Direct,
+            Optimizations::default(),
+        )
     }
 }
 
 impl Lowerer {
-    pub fn new(convention: CallingConvention) -> Self {
+    pub fn new(
+        convention: CallingConvention,
+        access: MemoryAccess,
+        optimizations: Optimizations,
+    ) -> Self {
         Self {
             convention,
+            access,
+            optimizations,
             function: MachineFunction::default(),
             values: Vec::new(),
+            live: Vec::new(),
+            pc: None,
             current: 0,
         }
+    }
+
+    pub fn function(&self) -> &MachineFunction<Instruction> {
+        &self.function
     }
 
     pub fn lower(
         &mut self,
         function: &Function,
-        layout: &GuestLayout,
-        host: &HostFunctions,
-    ) -> Result<&MachineFunction<Instruction>, LowerError> {
+        guest: &Guest,
+    ) -> Result<&mut MachineFunction<Instruction>, LowerError> {
+        self.current = 0;
+
+        self.pc = match guest.program_counter {
+            Some(slot) => Some(self.program_counter(guest, slot)?),
+            None => None,
+        };
+
         self.function.clear();
         self.values.clear();
         self.values.resize(function.instructions.len(), None);
+        self.live.clear();
+        self.live
+            .resize(function.instructions.len(), !self.optimizations.dead_code);
 
-        self.lower_inner(function, layout, host)
+        if self.optimizations.dead_code {
+            for index in (0..function.instructions.len()).rev() {
+                let instruction = &function.instructions[index];
+
+                if !instruction.opcode.is_pure() {
+                    self.live[index] = true;
+                }
+
+                if self.live[index] {
+                    for operand in instruction.operands(function) {
+                        self.live[operand.index()] = true;
+                    }
+                }
+            }
+        }
+
+        self.lower_inner(function, guest)
             .inspect_err(|_| self.function.clear())?;
 
-        Ok(&self.function)
+        Ok(&mut self.function)
+    }
+
+    fn program_counter(&self, guest: &Guest, slot: Slot) -> Result<ContextSlot, LowerError> {
+        let Some(slot) = guest.layout.slots.get(slot.index()) else {
+            return Err(self.error("program counter slot out of range"));
+        };
+
+        if !matches!(slot.ty, Type::I32 | Type::I64) {
+            return Err(self.error("program counter must be I32 or I64"));
+        }
+
+        let offset = i32::try_from(slot.offset)
+            .map_err(|_| self.error("program counter offset exceeds signed displacement"))?;
+
+        Ok(ContextSlot {
+            offset,
+            bits: slot.ty.bits(),
+        })
     }
 
     fn error(&self, message: impl Into<String>) -> LowerError {
@@ -223,23 +287,22 @@ impl Lowerer {
         self.function.new_register(RegisterClass::Integer)
     }
 
-    fn lower_inner(
-        &mut self,
-        function: &Function,
-        layout: &GuestLayout,
-        host: &HostFunctions,
-    ) -> Result<(), LowerError> {
+    fn lower_inner(&mut self, function: &Function, guest: &Guest) -> Result<(), LowerError> {
         self.function.name.clone_from(&function.name);
         self.function.comment.clone_from(&function.comment);
 
         self.current = function.instructions.len().saturating_sub(1);
 
         if !function.is_terminated() {
-            return Err(self.error("function must end in exit"));
+            return Err(self.error("function must end in exit or jump"));
         }
 
         for (index, instruction) in function.instructions.iter().enumerate() {
             self.current = index;
+
+            if !self.live[index] {
+                continue;
+            }
 
             let deferred = matches!(instruction.opcode, Opcode::Iconst | Opcode::Icmp);
 
@@ -265,7 +328,7 @@ impl Lowerer {
                     None
                 }
                 Opcode::GetState | Opcode::SetState => {
-                    let Some(slot) = layout.slots.get(instruction.imm as usize) else {
+                    let Some(slot) = guest.layout.slots.get(instruction.imm as usize) else {
                         return Err(self.error("slot index out of range"));
                     };
 
@@ -375,6 +438,10 @@ impl Lowerer {
                     })
                 }
                 Opcode::Load | Opcode::Store => {
+                    let Some(memory) = guest.memory else {
+                        return Err(self.error("guest memory is not configured"));
+                    };
+
                     if !matches!(self.value_type(function, a)?, Type::I32 | Type::I64) {
                         return Err(self.error("unsupported memory address type"));
                     }
@@ -386,26 +453,72 @@ impl Lowerer {
                     };
 
                     let bits = self.bits(ty)?;
+                    let size = instruction.imm;
 
-                    if !ty.is_valid_access_size(instruction.imm) {
+                    if !ty.is_valid_access_size(size) {
                         return Err(self.error("invalid memory access size"));
                     }
 
-                    if instruction.opcode == Opcode::Load {
-                        Some(Instruction::LoadMemory {
+                    let swap = memory.endian == Endian::Big && size > 1;
+                    let address = self.register(function, a)?;
+
+                    match (instruction.opcode, self.access) {
+                        (Opcode::Load, MemoryAccess::Callbacks) => Some(Instruction::LoadMemory {
                             destination: result.expect("typed instructions have a result"),
-                            address: self.register(function, a)?,
-                            size: instruction.imm,
+                            address,
+                            size,
                             bits,
                             convention: self.convention,
-                        })
-                    } else {
-                        Some(Instruction::StoreMemory {
-                            address: self.register(function, a)?,
+                        }),
+                        (Opcode::Load, MemoryAccess::Direct) if swap => {
+                            let loaded = self.new_register();
+
+                            self.function.instructions.push(Instruction::LoadDirect {
+                                destination: loaded,
+                                address,
+                                size,
+                                bits,
+                            });
+
+                            Some(Instruction::ByteSwap {
+                                destination: result.expect("typed instructions have a result"),
+                                source: loaded,
+                                size,
+                            })
+                        }
+                        (Opcode::Load, MemoryAccess::Direct) => Some(Instruction::LoadDirect {
+                            destination: result.expect("typed instructions have a result"),
+                            address,
+                            size,
+                            bits,
+                        }),
+                        (_, MemoryAccess::Callbacks) => Some(Instruction::StoreMemory {
+                            address,
                             value: self.register(function, b)?,
-                            size: instruction.imm,
+                            size,
                             convention: self.convention,
-                        })
+                        }),
+                        (_, MemoryAccess::Direct) => {
+                            let mut value = self.register(function, b)?;
+
+                            if swap {
+                                let swapped = self.new_register();
+
+                                self.function.instructions.push(Instruction::ByteSwap {
+                                    destination: swapped,
+                                    source: value,
+                                    size,
+                                });
+
+                                value = swapped;
+                            }
+
+                            Some(Instruction::StoreDirect {
+                                address,
+                                value,
+                                size,
+                            })
+                        }
                     }
                 }
                 Opcode::Call => {
@@ -413,7 +526,7 @@ impl Lowerer {
                         return Err(self.error("call index out of range"));
                     };
 
-                    let Some(target) = host.get(call.function) else {
+                    let Some(target) = guest.host_functions.get(call.function) else {
                         return Err(self.error("unknown host function"));
                     };
 
@@ -473,6 +586,32 @@ impl Lowerer {
                     }
 
                     Some(Instruction::Return)
+                }
+                Opcode::JumpIf | Opcode::Jump => {
+                    let Some(target) = function.jump_target(instruction) else {
+                        return Err(self.error("jump target index out of range"));
+                    };
+
+                    if instruction.ty != Type::Void {
+                        return Err(self.error("jump cannot produce a value"));
+                    }
+
+                    if instruction.opcode == Opcode::JumpIf {
+                        Some(Instruction::JumpIf {
+                            condition: self.condition(function, a)?,
+                            target,
+                            pc: self.pc,
+                        })
+                    } else {
+                        if index + 1 != function.instructions.len() {
+                            return Err(self.error("jump must be the last instruction"));
+                        }
+
+                        Some(Instruction::Jump {
+                            target,
+                            pc: self.pc,
+                        })
+                    }
                 }
                 opcode => {
                     return Err(self.error(format!("{opcode} lowering is not implemented yet")));

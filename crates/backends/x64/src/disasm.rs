@@ -3,7 +3,11 @@ use std::fmt::Write;
 use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
 
 pub fn disassemble(code: &[u8]) -> String {
-    let mut decoder = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
+    disassemble_at(code, 0)
+}
+
+pub fn disassemble_at(code: &[u8], address: u64) -> String {
+    let mut decoder = Decoder::with_ip(64, code, address, DecoderOptions::NONE);
     let mut formatter = IntelFormatter::new();
 
     let options = formatter.options_mut();
@@ -18,7 +22,7 @@ pub fn disassemble(code: &[u8]) -> String {
 
     while decoder.can_decode() {
         let instruction = decoder.decode();
-        let offset = instruction.ip() as usize;
+        let offset = instruction.ip().wrapping_sub(address) as usize;
 
         text.clear();
         bytes.clear();

@@ -1,19 +1,26 @@
 use crate::{
-    Call, Condition, Effects, Function, GuestLayout, HostFunctionId, HostFunctions, Instruction,
-    InstructionId, Opcode, Slot, SlotSet, Type, Value,
+    Call, Condition, Effects, Function, Guest, GuestLayout, GuestMemory, HostFunctionId,
+    HostFunctions, InstructionId, Opcode, Optimizations, Simplified, Slot, SlotSet, Type, Value,
 };
 
 #[derive(Debug)]
 pub struct FunctionBuilder<'a> {
     layout: &'a GuestLayout,
     host: &'a HostFunctions,
+    memory: Option<GuestMemory>,
+    program_counter: Option<Slot>,
+    optimizations: Optimizations,
     function: Function,
     cache: Vec<Option<Value>>,
     dirty: SlotSet,
+    masks: Vec<(Value, Value)>,
+    pc_known: bool,
 }
 
 impl<'a> FunctionBuilder<'a> {
-    pub fn new(layout: &'a GuestLayout, host: &'a HostFunctions) -> Self {
+    pub fn new(guest: &'a Guest, optimizations: Optimizations) -> Self {
+        let layout = &guest.layout;
+
         assert!(
             layout.slots.len() <= SlotSet::CAPACITY,
             "too many slots for SlotSet"
@@ -21,10 +28,15 @@ impl<'a> FunctionBuilder<'a> {
 
         Self {
             layout,
-            host,
+            host: &guest.host_functions,
+            memory: guest.memory,
+            program_counter: guest.program_counter,
+            optimizations,
             function: Function::default(),
             cache: vec![None; layout.slots.len()],
             dirty: SlotSet::empty(),
+            masks: Vec::new(),
+            pc_known: false,
         }
     }
 
@@ -32,10 +44,16 @@ impl<'a> FunctionBuilder<'a> {
         self.function.clear();
         self.cache.fill(None);
         self.dirty.clear();
+        self.masks.clear();
+        self.pc_known = false;
     }
 
     pub fn function(&self) -> &Function {
         &self.function
+    }
+
+    pub fn optimizations(&self) -> Optimizations {
+        self.optimizations
     }
 
     pub fn is_terminated(&self) -> bool {
@@ -67,40 +85,23 @@ impl<'a> FunctionBuilder<'a> {
             .insert(instruction, comment.into());
     }
 
-    fn push(&mut self, opcode: Opcode, ty: Type, args: [Value; 2], imm: u32) -> Value {
-        let index = u32::try_from(self.function.instructions.len()).expect("too many instructions");
+    pub fn assume_program_counter(&mut self, address: u64) {
+        let Some(pc) = self.program_counter else {
+            return;
+        };
 
-        assert_ne!(
-            index,
-            Value::NONE.0,
-            "instruction index reserved for Value::NONE"
-        );
+        let ty = self.layout.slot(pc).ty;
+        let value = self.iconst(ty, address);
 
-        self.function.instructions.push(Instruction {
-            opcode,
-            ty,
-            args,
-            imm,
-        });
-
-        Value(index)
+        self.cache[pc.index()] = Some(value);
+        self.dirty.insert(pc);
+        self.pc_known = true;
     }
 
     pub fn iconst(&mut self, ty: Type, value: u64) -> Value {
         assert!(ty.is_int_or_bool(), "expected integer or boolean type");
 
-        let value = value & ty.mask();
-
-        let imm = match ty {
-            Type::I64 => {
-                let index = u32::try_from(self.function.consts.len()).expect("too many constants");
-                self.function.consts.push(value);
-                index
-            }
-            _ => value as u32,
-        };
-
-        self.push(Opcode::Iconst, ty, [Value::NONE; 2], imm)
+        self.function.push_const(ty, value)
     }
 
     pub fn bconst(&mut self, value: bool) -> Value {
@@ -113,7 +114,9 @@ impl<'a> FunctionBuilder<'a> {
         }
 
         let ty = self.layout.slot(slot).ty;
-        let value = self.push(Opcode::GetState, ty, [Value::NONE; 2], slot.0.into());
+        let value = self
+            .function
+            .push(Opcode::GetState, ty, [Value::NONE; 2], slot.0.into());
 
         self.cache[slot.index()] = Some(value);
         value
@@ -126,15 +129,30 @@ impl<'a> FunctionBuilder<'a> {
             "slot type mismatch"
         );
 
+        if Some(slot) == self.program_counter {
+            self.pc_known = false;
+        }
+
         self.cache[slot.index()] = Some(value);
         self.dirty.insert(slot);
     }
 
-    fn write_back(&mut self) {
+    fn write_back(&mut self, jumping: bool) {
+        let kept = match self.program_counter {
+            Some(pc) if jumping && self.pc_known => Some(pc),
+            _ => None,
+        };
+
         for slot in std::mem::take(&mut self.dirty).iter() {
+            if Some(slot) == kept {
+                self.dirty.insert(slot);
+
+                continue;
+            }
+
             let value = self.cache[slot.index()].expect("dirty slot has a cached value");
 
-            self.push(
+            self.function.push(
                 Opcode::SetState,
                 Type::Void,
                 [value, Value::NONE],
@@ -154,38 +172,81 @@ impl<'a> FunctionBuilder<'a> {
             "invalid binary operand type"
         );
 
-        let bits = ty.bits();
-        let (ca, cb) = (self.const_value(a), self.const_value(b));
-
-        if let (Some(x), Some(y)) = (ca, cb) {
-            let result = opcode.eval(x, y, bits).expect("expected binary opcode");
-            return self.iconst(ty, result);
+        match self.function.simplify_binary(opcode, a, b) {
+            Simplified::Value(value) => value,
+            Simplified::Const(value) => self.iconst(ty, value),
+            Simplified::Operands(a, b) => match self.fold(opcode, ty, a, b) {
+                Some(value) => value,
+                None => self.function.push(opcode, ty, [a, b], 0),
+            },
         }
+    }
 
-        let (a, b, cb) = if ca.is_some() && opcode.is_commutative() {
-            (b, a, ca)
-        } else {
-            (a, b, cb)
-        };
+    fn fold(&mut self, opcode: Opcode, ty: Type, a: Value, b: Value) -> Option<Value> {
+        let right = self.const_value(b)?;
+        let left = *self.function.instruction(a);
 
-        match (opcode, cb) {
-            (Opcode::Iadd | Opcode::Isub | Opcode::Bor | Opcode::Bxor, Some(0)) => return a,
-            (opcode, Some(n)) if opcode.is_shift() && n % u64::from(bits) == 0 => return a,
-            (Opcode::Band, Some(0)) => return b,
-            (Opcode::Band, Some(mask)) if mask == ty.mask() => return a,
-            (Opcode::Bor, Some(mask)) if mask == ty.mask() => return b,
-            _ => {}
-        }
+        match opcode {
+            Opcode::Iadd | Opcode::Isub if self.optimizations.reassociate => {
+                if !matches!(left.opcode, Opcode::Iadd | Opcode::Isub) {
+                    return None;
+                }
 
-        if a == b {
-            match opcode {
-                Opcode::Band | Opcode::Bor => return a,
-                Opcode::Isub | Opcode::Bxor => return self.iconst(ty, 0),
-                _ => {}
+                let previous = self.const_value(left.args[1])?;
+
+                let previous = if left.opcode == Opcode::Isub {
+                    previous.wrapping_neg()
+                } else {
+                    previous
+                };
+
+                let right = if opcode == Opcode::Isub {
+                    right.wrapping_neg()
+                } else {
+                    right
+                };
+
+                let sum = self.iconst(ty, previous.wrapping_add(right));
+
+                Some(self.binary(Opcode::Iadd, left.args[0], sum))
             }
-        }
+            Opcode::Band if self.optimizations.fold_mask => {
+                if left.opcode == Opcode::Band
+                    && let Some(inner) = self.const_value(left.args[1])
+                {
+                    if inner & right == inner {
+                        return Some(a);
+                    }
 
-        self.push(opcode, ty, [a, b], 0)
+                    let mask = self.iconst(ty, inner & right);
+
+                    return Some(self.binary(Opcode::Band, left.args[0], mask));
+                }
+
+                let low_bits = right & right.wrapping_add(1) == 0;
+                let offset = matches!(left.opcode, Opcode::Iadd | Opcode::Isub)
+                    && self.const_value(left.args[1]).is_some();
+
+                if !low_bits || !offset {
+                    return None;
+                }
+
+                let input = *self.function.instruction(left.args[0]);
+                let covered = input.opcode == Opcode::Band
+                    && self
+                        .const_value(input.args[1])
+                        .is_some_and(|inner| inner & right == right);
+
+                if !covered {
+                    return None;
+                }
+
+                let value = self.binary(left.opcode, input.args[0], left.args[1]);
+
+                Some(self.binary(Opcode::Band, value, b))
+            }
+            _ => None,
+        }
     }
 
     pub fn iadd(&mut self, a: Value, b: Value) -> Value {
@@ -233,7 +294,7 @@ impl<'a> FunctionBuilder<'a> {
             return self.iconst(ty, !value);
         }
 
-        self.push(Opcode::Bnot, ty, [a, Value::NONE], 0)
+        self.function.push(Opcode::Bnot, ty, [a, Value::NONE], 0)
     }
 
     pub fn icmp(&mut self, condition: Condition, a: Value, b: Value) -> Value {
@@ -246,7 +307,8 @@ impl<'a> FunctionBuilder<'a> {
             return self.bconst(condition.eval(x, y, ty.bits()));
         }
 
-        self.push(Opcode::Icmp, Type::Bool, [a, b], condition as u32)
+        self.function
+            .push(Opcode::Icmp, Type::Bool, [a, b], condition as u32)
     }
 
     pub fn select(&mut self, condition: Value, a: Value, b: Value) -> Value {
@@ -267,7 +329,31 @@ impl<'a> FunctionBuilder<'a> {
             None => {}
         }
 
-        self.push(Opcode::Select, ty, [a, b], condition.0)
+        self.function.push(Opcode::Select, ty, [a, b], condition.0)
+    }
+
+    fn mask_address(&mut self, address: Value) -> Value {
+        let Some(memory) = self.memory else {
+            return address;
+        };
+
+        let ty = self.function.value_type(address);
+
+        if u32::from(memory.address_bits) >= ty.bits() {
+            return address;
+        }
+
+        for &(source, masked) in &self.masks {
+            if source == address {
+                return masked;
+            }
+        }
+
+        let mask = self.iconst(ty, memory.address_mask());
+        let masked = self.band(address, mask);
+        self.masks.push((address, masked));
+
+        masked
     }
 
     pub fn load(&mut self, ty: Type, size: u32, address: Value) -> Value {
@@ -278,7 +364,10 @@ impl<'a> FunctionBuilder<'a> {
         assert!(ty.is_int(), "expected integer load type");
         assert!(ty.is_valid_access_size(size), "invalid load size");
 
-        self.push(Opcode::Load, ty, [address, Value::NONE], size)
+        let address = self.mask_address(address);
+
+        self.function
+            .push(Opcode::Load, ty, [address, Value::NONE], size)
     }
 
     pub fn store(&mut self, size: u32, address: Value, value: Value) {
@@ -291,7 +380,10 @@ impl<'a> FunctionBuilder<'a> {
         assert!(ty.is_int(), "expected integer store type");
         assert!(ty.is_valid_access_size(size), "invalid store size");
 
-        self.push(Opcode::Store, Type::Void, [address, value], size);
+        let address = self.mask_address(address);
+
+        self.function
+            .push(Opcode::Store, Type::Void, [address, value], size);
     }
 
     pub fn call(&mut self, function: HostFunctionId, arguments: &[Value]) -> Option<Value> {
@@ -315,7 +407,7 @@ impl<'a> FunctionBuilder<'a> {
         let effects = host_function.effects;
 
         if effects != Effects::NONE {
-            self.write_back();
+            self.write_back(false);
         }
 
         let index = u32::try_from(self.function.calls.len()).expect("too many calls");
@@ -332,7 +424,9 @@ impl<'a> FunctionBuilder<'a> {
             arguments: start..end,
         });
 
-        let value = self.push(Opcode::Call, return_type, [Value::NONE; 2], index);
+        let value = self
+            .function
+            .push(Opcode::Call, return_type, [Value::NONE; 2], index);
 
         if effects.writes_state {
             self.cache.fill(None);
@@ -352,12 +446,45 @@ impl<'a> FunctionBuilder<'a> {
             return;
         }
 
-        self.write_back();
-        self.push(Opcode::ExitIf, Type::Void, [condition, Value::NONE], 0);
+        self.write_back(false);
+        self.function
+            .push(Opcode::ExitIf, Type::Void, [condition, Value::NONE], 0);
     }
 
     pub fn exit(&mut self) {
-        self.write_back();
-        self.push(Opcode::Exit, Type::Void, [Value::NONE; 2], 0);
+        self.write_back(false);
+        self.function
+            .push(Opcode::Exit, Type::Void, [Value::NONE; 2], 0);
+    }
+
+    pub fn jump(&mut self, target: u64) {
+        self.write_back(true);
+
+        let index = self.function.push_target(target);
+        self.function
+            .push(Opcode::Jump, Type::Void, [Value::NONE; 2], index);
+    }
+
+    pub fn jump_if(&mut self, condition: Value, target: u64) {
+        assert_eq!(
+            self.function.value_type(condition),
+            Type::Bool,
+            "expected boolean condition"
+        );
+
+        if self.const_value(condition) == Some(0) {
+            return;
+        }
+
+        self.write_back(true);
+
+        let index = self.function.push_target(target);
+        self.function
+            .push(Opcode::JumpIf, Type::Void, [condition, Value::NONE], index);
+    }
+
+    pub fn branch(&mut self, condition: Value, taken: u64, fallthrough: u64) {
+        self.jump_if(condition, taken);
+        self.jump(fallthrough);
     }
 }

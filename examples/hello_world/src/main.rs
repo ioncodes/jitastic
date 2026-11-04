@@ -1,7 +1,11 @@
 use std::mem::offset_of;
 use std::time::Instant;
 
-use jit_gir::{Effects, FunctionBuilder, GuestLayoutBuilder, HostFunctions, Type};
+use jit_gir::{
+    Effects, FunctionBuilder, Guest, GuestLayoutBuilder, HostFunctions, Optimizations, Type,
+};
+use jit_rt::DataMemory;
+use x64::{Compiler, Config};
 
 #[repr(C)]
 #[derive(Default)]
@@ -16,7 +20,6 @@ extern "C" fn print_sum(_: &mut State, sum: u32) {
 fn main() {
     let mut layout = GuestLayoutBuilder::new();
     let r0 = layout.add_slot("r0", Type::I32, offset_of!(State, r0));
-    let layout = layout.build();
 
     let mut host_functions = HostFunctions::new();
     let print_sum = host_functions.register(
@@ -25,8 +28,15 @@ fn main() {
         Effects::NONE,
     );
 
+    let guest = Guest {
+        layout: layout.build(),
+        host_functions,
+        memory: None,
+        program_counter: None,
+    };
+
     let start = Instant::now();
-    let mut builder = FunctionBuilder::new(&layout, &host_functions);
+    let mut builder = FunctionBuilder::new(&guest, Optimizations::default());
     builder.set_name("hello_world");
     builder.set_comment("Compute 6 + 7 and write the result to r0");
 
@@ -42,62 +52,39 @@ fn main() {
     builder.exit();
 
     #[cfg(feature = "verify-ir")]
-    jit_gir::verify(builder.function(), &layout, &host_functions).expect("invalid GIR");
+    jit_gir::verify(builder.function(), &guest).expect("invalid GIR");
 
     let gir = start.elapsed();
 
-    #[cfg(feature = "dump")]
-    {
-        println!("{layout}");
-        println!("{host_functions}");
-        println!("{}", builder.function().display(&host_functions));
-    }
-
     let start = Instant::now();
-    let mut lowerer = x64::Lowerer::default();
-    let machine = lowerer
-        .lower(builder.function(), &layout, &host_functions)
-        .expect("cannot lower hello_world to x64 MIR");
-    let lower = start.elapsed();
+    let config = Config {
+        arena_capacity: 4096,
+        ..Config::default()
+    };
+    let mut compiler: Compiler<State> =
+        Compiler::new(&guest, config).expect("cannot create the compiler");
+    let block = compiler
+        .compile(builder.function())
+        .expect("cannot compile hello_world");
+    let compile = start.elapsed();
 
-    #[cfg(feature = "dump")]
-    println!("{machine}");
-
-    let start = Instant::now();
-    let mut allocator = jit_mir::LocalAllocator::default();
-    let mut allocation = jit_mir::Allocation::default();
-
-    allocator
-        .allocate(machine, &x64::ALLOCATABLE_REGISTERS, &mut allocation)
-        .expect("cannot allocate hello_world registers");
-    let allocate = start.elapsed();
-
-    let start = Instant::now();
-    let code = x64::assemble(machine, &allocation, x64::CallingConvention::native(), None)
-        .expect("cannot assemble hello_world");
-    let assemble = start.elapsed();
-
-    #[cfg(feature = "dump")]
-    println!(
-        "x64 func {} {{\n{}}}",
-        machine.name,
-        x64::disassemble(&code)
-    );
-
-    let start = Instant::now();
-    let mut arena = jit_rt::CodeArena::new(code.len()).expect("cannot map code memory");
-    let entry = arena.allocate(&code).expect("cannot place hello_world");
-    let place = start.elapsed();
-
-    let total = gir + lower + allocate + assemble + place;
-    println!(
-        "timings: gir {gir:?}, lower {lower:?}, allocate {allocate:?}, assemble {assemble:?}, place {place:?}, total {total:?}"
-    );
-    let entry = unsafe { std::mem::transmute::<*const u8, x64::EntryPoint>(entry) };
+    println!("timings: gir {gir:?}, compile {compile:?}");
 
     let mut state = State::default();
-
-    unsafe { entry((&raw mut state).cast(), std::ptr::null()) };
+    block.run(&mut state, DataMemory::None);
 
     println!("r0 = {}", state.r0);
+
+    #[cfg(feature = "dump")]
+    {
+        println!("{}", guest.layout);
+        println!("{}", guest.host_functions);
+        println!("{}", builder.function().display(&guest.host_functions));
+        println!("{}", compiler.machine());
+        println!(
+            "x64 func {} {{\n{}}}",
+            compiler.machine().name,
+            x64::disassemble(block.code())
+        );
+    }
 }
