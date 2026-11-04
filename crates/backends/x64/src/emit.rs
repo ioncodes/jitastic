@@ -8,7 +8,7 @@ use std::mem::offset_of;
 
 use dynasmrt::x64::X64Relocation;
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler};
-use jit_gir::Condition;
+use jit_gir::{Condition, MemoryAccess, MemoryAccessCallbacks};
 use jit_mir::{Allocation, Emitter, MachineFunction, PhysicalRegister, RegisterClass};
 
 use crate::{BinaryOperation, CallingConvention, Instruction};
@@ -30,14 +30,7 @@ pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 12] = [
 
 pub type LoadMemory = unsafe extern "C" fn(*mut u8, u64, u32) -> u64;
 pub type StoreMemory = unsafe extern "C" fn(*mut u8, u64, u32, u64);
-pub type EntryPoint = unsafe extern "C" fn(*mut u8, *const MemoryCallbacks);
-
-#[repr(C)]
-pub struct MemoryCallbacks {
-    pub user: *mut u8,
-    pub load: LoadMemory,
-    pub store: StoreMemory,
-}
+pub type EntryPoint = unsafe extern "C" fn(*mut u8, *const MemoryAccessCallbacks);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssemblyError(pub String);
@@ -54,10 +47,11 @@ macro_rules! x64 {
     ($asm:expr; $($tokens:tt)*) => { dynasm::dynasm!($asm; .arch x64; $($tokens)*) };
 }
 
-struct Assembler {
+struct Assembler<'a> {
     code: VecAssembler<X64Relocation>,
     epilogue: DynamicLabel,
     convention: CallingConvention,
+    memory_access: Option<&'a MemoryAccess>,
     spill_base: i32,
     spill_count: usize,
 }
@@ -66,6 +60,7 @@ pub fn assemble(
     function: &MachineFunction<Instruction>,
     allocation: &Allocation,
     convention: CallingConvention,
+    memory_access: Option<&MemoryAccess>,
 ) -> Result<Vec<u8>, AssemblyError> {
     let spill_slots = allocation.spill_slots();
 
@@ -120,6 +115,7 @@ pub fn assemble(
         code,
         epilogue,
         convention,
+        memory_access,
         spill_base: spill_base as i32,
         spill_count: spill_slots.len(),
     };
@@ -141,7 +137,7 @@ pub fn assemble(
         .map_err(|error| AssemblyError(error.to_string()))
 }
 
-impl Assembler {
+impl Assembler<'_> {
     fn register(&self, register: PhysicalRegister) -> Result<u8, AssemblyError> {
         if !ALLOCATABLE_REGISTERS.contains(&register) {
             return Err(AssemblyError(
@@ -181,7 +177,7 @@ impl Assembler {
             return Err(AssemblyError("invalid memory access size".into()));
         }
 
-        let user = offset_of!(MemoryCallbacks, user) as i32;
+        let user = offset_of!(MemoryAccessCallbacks, user_context) as i32;
         let first = convention.argument_register(0).unwrap().number();
         let third = convention.argument_register(2).unwrap().number();
 
@@ -189,9 +185,47 @@ impl Assembler {
 
         Ok(())
     }
+
+    fn load_memory(
+        &mut self,
+        size: u32,
+        convention: CallingConvention,
+    ) -> Result<(), AssemblyError> {
+        match self.memory_access {
+            Some(MemoryAccess::Callbacks(_)) => {
+                self.memory_arguments(size, convention)?;
+
+                let offset = offset_of!(MemoryAccessCallbacks, read) as i32;
+
+                x64!(self.code; call QWORD [r14 + offset]);
+            }
+            None => return Err(AssemblyError("memory access is not configured".into())),
+        }
+
+        Ok(())
+    }
+
+    fn store_memory(
+        &mut self,
+        size: u32,
+        convention: CallingConvention,
+    ) -> Result<(), AssemblyError> {
+        match self.memory_access {
+            Some(MemoryAccess::Callbacks(_)) => {
+                self.memory_arguments(size, convention)?;
+
+                let offset = offset_of!(MemoryAccessCallbacks, write) as i32;
+
+                x64!(self.code; call QWORD [r14 + offset]);
+            }
+            None => return Err(AssemblyError("memory access is not configured".into())),
+        }
+
+        Ok(())
+    }
 }
 
-impl Emitter<Instruction> for Assembler {
+impl Emitter<Instruction> for Assembler<'_> {
     type Error = AssemblyError;
 
     fn emit_instruction(
@@ -302,38 +336,11 @@ impl Emitter<Instruction> for Assembler {
                 }
             }
             Instruction::LoadMemory {
-                size,
-                bits,
-                convention,
-                ..
-            } => {
-                if !matches!(bits, 32 | 64) || size * 8 > bits {
-                    return Err(AssemblyError("invalid memory load width".into()));
-                }
-
-                self.memory_arguments(size, convention)?;
-
-                let offset = offset_of!(MemoryCallbacks, load) as i32;
-
-                x64!(self.code; call QWORD [r14 + offset]);
-
-                match size {
-                    1 => x64!(self.code; movzx eax, al),
-                    2 => x64!(self.code; movzx eax, ax),
-                    4 => x64!(self.code; mov eax, eax),
-                    8 => {}
-                    _ => unreachable!(),
-                }
-            }
+                size, convention, ..
+            } => self.load_memory(size, convention)?,
             Instruction::StoreMemory {
                 size, convention, ..
-            } => {
-                self.memory_arguments(size, convention)?;
-
-                let offset = offset_of!(MemoryCallbacks, store) as i32;
-
-                x64!(self.code; call QWORD [r14 + offset]);
-            }
+            } => self.store_memory(size, convention)?,
             Instruction::Call {
                 address,
                 return_bits,
