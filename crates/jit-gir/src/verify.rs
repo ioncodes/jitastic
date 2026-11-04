@@ -1,0 +1,268 @@
+use std::fmt;
+
+use crate::{Condition, Function, GuestLayout, HostFunctions, Instruction, Opcode, SlotSet, Type};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyError {
+    pub instruction: u32,
+    pub message: String,
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "GIR verify error at instruction {}: {}",
+            self.instruction, self.message
+        )
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+macro_rules! bail {
+    ($($message:tt)+) => {
+        return Err(format!($($message)+))
+    };
+}
+
+pub fn verify(
+    function: &Function,
+    layout: &GuestLayout,
+    host: &HostFunctions,
+) -> Result<(), VerifyError> {
+    check_limits(function, layout).map_err(|message| VerifyError {
+        instruction: 0,
+        message,
+    })?;
+
+    let last = function.instructions.len().saturating_sub(1);
+
+    if !function.is_terminated() {
+        return Err(VerifyError {
+            instruction: last as u32,
+            message: "function does not end in exit".into(),
+        });
+    }
+
+    let mut stored = SlotSet::empty();
+
+    for (index, instruction) in function.instructions.iter().enumerate() {
+        check_instruction(
+            function,
+            layout,
+            host,
+            instruction,
+            index,
+            last,
+            &mut stored,
+        )
+        .map_err(|message| VerifyError {
+            instruction: index as u32,
+            message,
+        })?;
+    }
+
+    Ok(())
+}
+
+fn check_limits(function: &Function, layout: &GuestLayout) -> Result<(), String> {
+    if layout.slots.len() > SlotSet::CAPACITY {
+        bail!("too many slots for SlotSet");
+    }
+
+    if layout.slots.iter().any(|slot| slot.ty == Type::Void) {
+        bail!("slot cannot have type void");
+    }
+
+    if function.instructions.len() > u32::MAX as usize {
+        bail!("too many instructions");
+    }
+
+    Ok(())
+}
+
+fn check_instruction(
+    function: &Function,
+    layout: &GuestLayout,
+    host: &HostFunctions,
+    instruction: &Instruction,
+    index: usize,
+    last: usize,
+    stored: &mut SlotSet,
+) -> Result<(), String> {
+    let opcode = instruction.opcode;
+
+    let unused_args = &instruction.args[opcode.num_args()..];
+
+    if unused_args.iter().any(|value| !value.is_none()) {
+        bail!("{opcode} has an unexpected operand");
+    }
+
+    let call_site = if opcode == Opcode::Call {
+        let Some(call) = function.calls.get(instruction.imm as usize) else {
+            bail!("call index out of range");
+        };
+
+        let Some(host_function) = host.get(call.function) else {
+            bail!("host function index out of range");
+        };
+
+        let Some(arguments) = function.call_args(call) else {
+            bail!("call arguments out of range");
+        };
+
+        Some((host_function, arguments))
+    } else {
+        None
+    };
+
+    for (operand, value) in instruction.operands(function).enumerate() {
+        if value.is_none() || value.index() >= index {
+            bail!("{opcode} operand {operand} is not defined before use");
+        }
+
+        if !function.instruction(value).has_result() {
+            bail!("{opcode} operand {operand} ({value}) has no value");
+        }
+    }
+
+    let ty = |operand: usize| function.value_type(instruction.args[operand]);
+
+    match opcode {
+        Opcode::Iconst => {
+            if !instruction.ty.is_int_or_bool() {
+                bail!("iconst of {}", instruction.ty);
+            }
+
+            if instruction.ty == Type::I64 {
+                if instruction.imm as usize >= function.consts.len() {
+                    bail!("iconst.i64 constant index out of range");
+                }
+            } else if u64::from(instruction.imm) & !instruction.ty.mask() != 0 {
+                bail!("iconst value does not fit {}", instruction.ty);
+            }
+        }
+        Opcode::GetState => {
+            let Some(slot) = layout.slots.get(instruction.imm as usize) else {
+                bail!("slot out of range");
+            };
+
+            if instruction.ty != slot.ty {
+                bail!("get_state type differs from the slot type");
+            }
+
+            if stored.contains(instruction.slot()) {
+                bail!("get_state of {} after set_state", slot.name);
+            }
+        }
+        Opcode::SetState => {
+            let Some(slot) = layout.slots.get(instruction.imm as usize) else {
+                bail!("slot out of range");
+            };
+
+            if instruction.ty != Type::Void || ty(0) != slot.ty {
+                bail!("set_state type mismatch");
+            }
+
+            stored.insert(instruction.slot());
+        }
+        Opcode::Iadd
+        | Opcode::Isub
+        | Opcode::Band
+        | Opcode::Bor
+        | Opcode::Bxor
+        | Opcode::Shl
+        | Opcode::Lshr
+        | Opcode::Ashr
+        | Opcode::Rotr => {
+            let valid_type = if opcode.is_bitwise() {
+                instruction.ty.is_int_or_bool()
+            } else {
+                instruction.ty.is_int()
+            };
+
+            if !valid_type || ty(0) != instruction.ty || ty(1) != instruction.ty {
+                bail!("{opcode} type mismatch");
+            }
+        }
+        Opcode::Bnot => {
+            if !instruction.ty.is_int_or_bool() || ty(0) != instruction.ty {
+                bail!("bnot type mismatch");
+            }
+        }
+        Opcode::Icmp => {
+            if Condition::try_from(instruction.imm).is_err() {
+                bail!("bad condition code");
+            }
+
+            if instruction.ty != Type::Bool || !ty(0).is_int_or_bool() || ty(0) != ty(1) {
+                bail!("icmp type mismatch");
+            }
+        }
+        Opcode::Select => {
+            if instruction.ty == Type::Void
+                || function.value_type(instruction.select_cond()) != Type::Bool
+                || ty(0) != instruction.ty
+                || ty(1) != instruction.ty
+            {
+                bail!("select type mismatch");
+            }
+        }
+        Opcode::Load | Opcode::Store => {
+            let value_type = if opcode == Opcode::Load {
+                instruction.ty
+            } else {
+                ty(1)
+            };
+
+            if !ty(0).is_int()
+                || !value_type.is_int()
+                || (opcode == Opcode::Store && instruction.ty != Type::Void)
+            {
+                bail!("{opcode} type mismatch");
+            }
+
+            if !value_type.is_valid_access_size(instruction.imm) {
+                bail!("{opcode} of {} bytes into {value_type}", instruction.imm);
+            }
+        }
+        Opcode::Call => {
+            let (host_function, arguments) = call_site.expect("call site was checked above");
+
+            if arguments.len() != host_function.parameters.len() {
+                bail!("call argument count mismatch");
+            }
+
+            for (&argument, &expected) in arguments.iter().zip(&host_function.parameters) {
+                if function.value_type(argument) != expected {
+                    bail!("call argument type mismatch");
+                }
+            }
+
+            if instruction.ty != host_function.return_type {
+                bail!("call return type mismatch");
+            }
+
+            if host_function.effects.writes_state {
+                stored.clear();
+            }
+        }
+        Opcode::Exit if index != last => bail!("exit is not the last instruction"),
+        Opcode::ExitIf | Opcode::Exit => {
+            if instruction.imm != 0 {
+                bail!("{opcode} has an unexpected immediate");
+            }
+
+            if instruction.ty != Type::Void {
+                bail!("{opcode} cannot produce a value");
+            }
+
+            if opcode == Opcode::ExitIf && ty(0) != Type::Bool {
+                bail!("exit_if condition must be boolean");
+            }
+        }
+    }
+
+    Ok(())
+}

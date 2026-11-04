@@ -1,0 +1,364 @@
+use std::fmt;
+
+use jit_gir::Condition;
+use jit_mir::{MachineInstruction, Operand, PhysicalRegister, RegisterSet, VirtualRegister};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallingConvention {
+    Windows,
+    SystemV,
+}
+
+impl CallingConvention {
+    pub const fn native() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::SystemV
+        }
+    }
+
+    pub fn argument_register(self, index: usize) -> Option<PhysicalRegister> {
+        let registers: &[u8] = match self {
+            Self::Windows => &[1, 2, 8, 9],
+            Self::SystemV => &[7, 6, 2, 1, 8, 9],
+        };
+        let number = *registers.get(index)?;
+        Some(PhysicalRegister::integer(number))
+    }
+
+    pub fn clobbers(self) -> RegisterSet {
+        let (integers, floats): (&[u8], u8) = match self {
+            Self::Windows => (&[0, 1, 2, 8, 9, 10, 11], 6),
+            Self::SystemV => (&[0, 1, 2, 6, 7, 8, 9, 10, 11], 16),
+        };
+
+        let mut clobbers = RegisterSet::empty();
+
+        for &number in integers {
+            clobbers.insert(PhysicalRegister::integer(number));
+        }
+
+        for number in 0..floats {
+            clobbers.insert(PhysicalRegister::float(number));
+        }
+
+        clobbers
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum BinaryOperation {
+    Add,
+    Subtract,
+    And,
+    Or,
+    Xor,
+}
+
+impl BinaryOperation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Subtract => "sub",
+            Self::And => "and",
+            Self::Or => "or",
+            Self::Xor => "xor",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Instruction {
+    Constant {
+        destination: VirtualRegister,
+        bits: u32,
+        value: u64,
+    },
+    ContextAddress {
+        destination: VirtualRegister,
+    },
+    LoadContext {
+        destination: VirtualRegister,
+        bits: u32,
+        offset: i32,
+    },
+    StoreContext {
+        source: VirtualRegister,
+        bits: u32,
+        offset: i32,
+    },
+    Binary {
+        operation: BinaryOperation,
+        bits: u32,
+        destination: VirtualRegister,
+        left: VirtualRegister,
+        right: VirtualRegister,
+    },
+    Compare {
+        condition: Condition,
+        bits: u32,
+        destination: VirtualRegister,
+        left: VirtualRegister,
+        right: VirtualRegister,
+    },
+    Select {
+        bits: u32,
+        destination: VirtualRegister,
+        condition: VirtualRegister,
+        on_true: VirtualRegister,
+        on_false: VirtualRegister,
+    },
+    LoadMemory {
+        destination: VirtualRegister,
+        address: VirtualRegister,
+        size: u32,
+        bits: u32,
+        convention: CallingConvention,
+    },
+    StoreMemory {
+        address: VirtualRegister,
+        value: VirtualRegister,
+        size: u32,
+        convention: CallingConvention,
+    },
+    Call {
+        name: &'static str,
+        address: usize,
+        arguments: Vec<VirtualRegister>,
+        destination: Option<VirtualRegister>,
+        return_bits: u32,
+        convention: CallingConvention,
+    },
+    ReturnIf {
+        condition: VirtualRegister,
+    },
+    Return,
+}
+
+impl MachineInstruction for Instruction {
+    fn operands(&self, mut visit: impl FnMut(Operand)) {
+        match *self {
+            Self::Constant { destination, .. }
+            | Self::ContextAddress { destination }
+            | Self::LoadContext { destination, .. } => visit(Operand::Definition(destination)),
+            Self::StoreContext { source, .. } => visit(Operand::Use(source)),
+            Self::Binary {
+                destination,
+                left,
+                right,
+                ..
+            } => {
+                visit(Operand::Use(left));
+                visit(Operand::Use(right));
+                visit(Operand::Reuse {
+                    register: destination,
+                    input: 0,
+                });
+            }
+            Self::Compare {
+                destination,
+                left,
+                right,
+                ..
+            } => {
+                visit(Operand::Use(left));
+                visit(Operand::Use(right));
+                visit(Operand::Definition(destination));
+            }
+            Self::Select {
+                destination,
+                condition,
+                on_true,
+                on_false,
+                ..
+            } => {
+                visit(Operand::Use(condition));
+                visit(Operand::Use(on_true));
+                visit(Operand::Use(on_false));
+                visit(Operand::Reuse {
+                    register: destination,
+                    input: 2,
+                });
+            }
+            Self::LoadMemory {
+                destination,
+                address,
+                convention,
+                ..
+            } => {
+                visit(Operand::FixedUse {
+                    register: address,
+                    physical: convention.argument_register(1).unwrap(),
+                });
+                visit(Operand::FixedDefinition {
+                    register: destination,
+                    physical: PhysicalRegister::integer(0),
+                });
+            }
+            Self::StoreMemory {
+                address,
+                value,
+                convention,
+                ..
+            } => {
+                visit(Operand::FixedUse {
+                    register: address,
+                    physical: convention.argument_register(1).unwrap(),
+                });
+                visit(Operand::FixedUse {
+                    register: value,
+                    physical: convention.argument_register(3).unwrap(),
+                });
+            }
+            Self::Call {
+                ref arguments,
+                destination,
+                convention,
+                ..
+            } => {
+                for (index, &register) in arguments.iter().enumerate() {
+                    visit(Operand::FixedUse {
+                        register,
+                        physical: convention
+                            .argument_register(index)
+                            .expect("too many register arguments"),
+                    });
+                }
+                if let Some(register) = destination {
+                    visit(Operand::FixedDefinition {
+                        register,
+                        physical: PhysicalRegister::integer(0),
+                    });
+                }
+            }
+            Self::ReturnIf { condition } => visit(Operand::Use(condition)),
+            Self::Return => {}
+        }
+    }
+
+    fn clobbers(&self) -> RegisterSet {
+        match self {
+            Self::Call { convention, .. }
+            | Self::LoadMemory { convention, .. }
+            | Self::StoreMemory { convention, .. } => convention.clobbers(),
+            _ => RegisterSet::empty(),
+        }
+    }
+}
+
+const REGISTER_NAMES: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15",
+];
+
+fn register_name(register: PhysicalRegister) -> &'static str {
+    REGISTER_NAMES[register.number() as usize]
+}
+
+impl fmt::Display for Instruction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Constant {
+                destination,
+                bits,
+                value,
+            } => write!(f, "{destination} = mov{bits} {value}"),
+            Self::ContextAddress { destination } => write!(f, "{destination} = context_address"),
+            Self::LoadContext {
+                destination,
+                bits,
+                offset,
+            } => write!(
+                f,
+                "{destination} = load_context{bits} [context + 0x{offset:x}]"
+            ),
+            Self::StoreContext {
+                source,
+                bits,
+                offset,
+            } => write!(f, "store_context{bits} [context + 0x{offset:x}], {source}"),
+            Self::Binary {
+                operation,
+                bits,
+                destination,
+                left,
+                right,
+            } => write!(
+                f,
+                "{destination} = {}{bits} {left}, {right}",
+                operation.name()
+            ),
+            Self::Compare {
+                condition,
+                bits,
+                destination,
+                left,
+                right,
+            } => write!(
+                f,
+                "{destination} = cmp{bits}.set{condition} {left}, {right}"
+            ),
+            Self::Select {
+                bits,
+                destination,
+                condition,
+                on_true,
+                on_false,
+            } => write!(
+                f,
+                "{destination} = test.cmovne{bits} {condition}, {on_true}, {on_false}"
+            ),
+            Self::LoadMemory {
+                destination,
+                address,
+                size,
+                bits,
+                convention,
+            } => write!(
+                f,
+                "{destination}:rax = call @memory.load{bits}(address {address}:{}, size {size})",
+                register_name(convention.argument_register(1).unwrap())
+            ),
+            Self::StoreMemory {
+                address,
+                value,
+                size,
+                convention,
+            } => write!(
+                f,
+                "call @memory.store(address {address}:{}, size {size}, value {value}:{})",
+                register_name(convention.argument_register(1).unwrap()),
+                register_name(convention.argument_register(3).unwrap())
+            ),
+            Self::Call {
+                name,
+                arguments,
+                destination,
+                convention,
+                ..
+            } => {
+                if let Some(destination) = destination {
+                    write!(f, "{destination}:rax = ")?;
+                }
+
+                write!(f, "call @{name}(")?;
+
+                for (index, argument) in arguments.iter().enumerate() {
+                    if index != 0 {
+                        f.write_str(", ")?;
+                    }
+
+                    match convention.argument_register(index) {
+                        Some(physical) => write!(f, "{argument}:{}", register_name(physical))?,
+                        None => write!(f, "{argument}:<unsupported stack argument>")?,
+                    }
+                }
+
+                f.write_str(")")
+            }
+            Self::ReturnIf { condition } => write!(f, "test.ret_if {condition}"),
+            Self::Return => write!(f, "ret"),
+        }
+    }
+}
