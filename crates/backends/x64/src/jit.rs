@@ -457,12 +457,14 @@ impl<'a, F: Frontend> Jit<'a, F> {
         let registers = Registers::linked(compiler.registers.fields.clone())?;
         let (enter, exit) = create_trampoline(&compiler.arena, &registers)?;
 
+        let mut optimizations = config.optimizations;
+
+        if config.access == MemoryAccess::Callbacks {
+            optimizations.forward_stores = false;
+        }
+
         Ok(Self {
-            builder: BlockBuilder::new(
-                frontend,
-                config.max_block_instructions,
-                config.optimizations,
-            ),
+            builder: BlockBuilder::new(frontend, config.max_block_instructions, optimizations),
             compiler,
             registers,
             lookup: HashMap::new(),

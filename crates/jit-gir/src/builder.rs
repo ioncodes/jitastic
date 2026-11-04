@@ -3,6 +3,14 @@ use crate::{
     HostFunctions, InstructionId, Opcode, Optimizations, Simplified, Slot, SlotSet, Type, Value,
 };
 
+#[derive(Clone, Copy, Debug)]
+struct CachedAccess {
+    address: Value,
+    size: u32,
+    value: Value,
+    dirty: bool,
+}
+
 #[derive(Debug)]
 pub struct FunctionBuilder<'a> {
     layout: &'a GuestLayout,
@@ -14,6 +22,7 @@ pub struct FunctionBuilder<'a> {
     cache: Vec<Option<Value>>,
     dirty: SlotSet,
     masks: Vec<(Value, Value)>,
+    cached: Option<CachedAccess>,
     pc_known: bool,
 }
 
@@ -36,6 +45,7 @@ impl<'a> FunctionBuilder<'a> {
             cache: vec![None; layout.slots.len()],
             dirty: SlotSet::empty(),
             masks: Vec::new(),
+            cached: None,
             pc_known: false,
         }
     }
@@ -45,6 +55,7 @@ impl<'a> FunctionBuilder<'a> {
         self.cache.fill(None);
         self.dirty.clear();
         self.masks.clear();
+        self.cached = None;
         self.pc_known = false;
     }
 
@@ -137,7 +148,31 @@ impl<'a> FunctionBuilder<'a> {
         self.dirty.insert(slot);
     }
 
+    fn flush_memory(&mut self) {
+        let Some(cached) = self.cached.as_mut() else {
+            return;
+        };
+
+        if !cached.dirty {
+            return;
+        }
+
+        cached.dirty = false;
+
+        let CachedAccess {
+            address,
+            size,
+            value,
+            ..
+        } = *cached;
+
+        self.function
+            .push(Opcode::Store, Type::Void, [address, value], size);
+    }
+
     fn write_back(&mut self, jumping: bool) {
+        self.flush_memory();
+
         let kept = match self.program_counter {
             Some(pc) if jumping && self.pc_known => Some(pc),
             _ => None,
@@ -366,8 +401,30 @@ impl<'a> FunctionBuilder<'a> {
 
         let address = self.mask_address(address);
 
-        self.function
-            .push(Opcode::Load, ty, [address, Value::NONE], size)
+        if let Some(cached) = self.cached
+            && cached.address == address
+            && cached.size == size
+            && self.function.value_type(cached.value) == ty
+        {
+            return cached.value;
+        }
+
+        self.flush_memory();
+
+        let value = self
+            .function
+            .push(Opcode::Load, ty, [address, Value::NONE], size);
+
+        if self.optimizations.forward_stores {
+            self.cached = Some(CachedAccess {
+                address,
+                size,
+                value,
+                dirty: false,
+            });
+        }
+
+        value
     }
 
     pub fn store(&mut self, size: u32, address: Value, value: Value) {
@@ -382,8 +439,23 @@ impl<'a> FunctionBuilder<'a> {
 
         let address = self.mask_address(address);
 
-        self.function
-            .push(Opcode::Store, Type::Void, [address, value], size);
+        if !self.optimizations.forward_stores {
+            self.function
+                .push(Opcode::Store, Type::Void, [address, value], size);
+            return;
+        }
+
+        match self.cached {
+            Some(cached) if cached.address == address && cached.size == size => {}
+            _ => self.flush_memory(),
+        }
+
+        self.cached = Some(CachedAccess {
+            address,
+            size,
+            value,
+            dirty: true,
+        });
     }
 
     pub fn call(&mut self, function: HostFunctionId, arguments: &[Value]) -> Option<Value> {
@@ -405,6 +477,9 @@ impl<'a> FunctionBuilder<'a> {
 
         let return_type = host_function.return_type;
         let effects = host_function.effects;
+
+        self.flush_memory();
+        self.cached = None;
 
         if effects != Effects::NONE {
             self.write_back(false);

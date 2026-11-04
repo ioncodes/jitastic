@@ -5,6 +5,7 @@ pub struct Optimizations {
     pub fold_mask: bool,
     pub dead_code: bool,
     pub fuse_branch: bool,
+    pub forward_stores: bool,
 }
 
 impl Optimizations {
@@ -14,6 +15,7 @@ impl Optimizations {
         fold_mask: false,
         dead_code: false,
         fuse_branch: false,
+        forward_stores: false,
     };
 
     pub const INLINE: Self = Self {
@@ -22,6 +24,7 @@ impl Optimizations {
         fold_mask: true,
         dead_code: true,
         fuse_branch: true,
+        forward_stores: true,
     };
 }
 
