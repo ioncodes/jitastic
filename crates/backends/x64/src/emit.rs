@@ -3,7 +3,7 @@ use std::mem::offset_of;
 
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Encoder, IcedError};
-use jit_gir::Condition;
+use jit_gir::{Condition, MemoryAccess, MemoryAccessCallbacks};
 use jit_mir::{
     Allocation, Edit, Emitter, MachineFunction, PhysicalRegister, RegisterClass, RegisterSet,
 };
@@ -25,16 +25,7 @@ pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 12] = [
     PhysicalRegister::integer(13),
 ];
 
-pub type LoadMemory = unsafe extern "C" fn(*mut u8, u64, u32) -> u64;
-pub type StoreMemory = unsafe extern "C" fn(*mut u8, u64, u32, u64);
-pub type EntryPoint = unsafe extern "C" fn(*mut u8, *const MemoryCallbacks);
-
-#[repr(C)]
-pub struct MemoryCallbacks {
-    pub user: *mut u8,
-    pub load: LoadMemory,
-    pub store: StoreMemory,
-}
+pub type EntryPoint = unsafe extern "C" fn(*mut u8, *const MemoryAccessCallbacks);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssemblyError(pub String);
@@ -81,12 +72,13 @@ macro_rules! sized {
     };
 }
 
-struct Assembler {
+struct Assembler<'a> {
     code: CodeAssembler,
     encoder: Encoder,
     length: usize,
     fixups: Vec<usize>,
     convention: CallingConvention,
+    memory_access: Option<&'a MemoryAccess>,
     spill_base: i32,
     spill_count: usize,
     remaining: usize,
@@ -96,6 +88,7 @@ pub fn assemble(
     function: &MachineFunction<Instruction>,
     allocation: &Allocation,
     convention: CallingConvention,
+    memory_access: Option<&MemoryAccess>,
 ) -> Result<Vec<u8>, AssemblyError> {
     let spill_slots = allocation.spill_slots();
 
@@ -163,6 +156,7 @@ pub fn assemble(
         length: 0,
         fixups: Vec::new(),
         convention,
+        memory_access,
         spill_base: spill_base as i32,
         spill_count: spill_slots.len(),
         remaining: function.instructions.len(),
@@ -215,7 +209,7 @@ pub fn assemble(
     Ok(bytes)
 }
 
-impl Assembler {
+impl Assembler<'_> {
     fn flush(&mut self) -> Result<(), AssemblyError> {
         for instruction in self.code.instructions() {
             self.length += self.encoder.encode(instruction, self.length as u64)?;
@@ -303,10 +297,11 @@ impl Assembler {
         Ok(())
     }
 
-    fn memory_arguments(
+    fn memory_access(
         &mut self,
         size: u32,
         convention: CallingConvention,
+        callback: usize,
     ) -> Result<(), AssemblyError> {
         self.check_convention(convention)?;
 
@@ -314,18 +309,24 @@ impl Assembler {
             return Err(AssemblyError("invalid memory access size".into()));
         }
 
-        let user = offset_of!(MemoryCallbacks, user) as i32;
-        let first = usize::from(convention.argument_register(0).unwrap().number());
-        let third = usize::from(convention.argument_register(2).unwrap().number());
+        match self.memory_access {
+            Some(MemoryAccess::Callbacks(_)) => {
+                let user = offset_of!(MemoryAccessCallbacks, user_context) as i32;
+                let first = usize::from(convention.argument_register(0).unwrap().number());
+                let third = usize::from(convention.argument_register(2).unwrap().number());
 
-        self.code.mov(GPR64[first], qword_ptr(r14 + user))?;
-        self.code.mov(GPR32[third], size)?;
+                self.code.mov(GPR64[first], qword_ptr(r14 + user))?;
+                self.code.mov(GPR32[third], size)?;
+                self.code.call(qword_ptr(r14 + callback as i32))?;
+            }
+            None => return Err(AssemblyError("memory access is not configured".into())),
+        }
 
         Ok(())
     }
 }
 
-impl Emitter<Instruction> for Assembler {
+impl Emitter<Instruction> for Assembler<'_> {
     type Error = AssemblyError;
 
     fn emit_instruction(
@@ -463,21 +464,11 @@ impl Emitter<Instruction> for Assembler {
                     return Err(AssemblyError("invalid memory load width".into()));
                 }
 
-                self.memory_arguments(size, convention)?;
-
-                let offset = offset_of!(MemoryCallbacks, load) as i32;
-
-                self.code.call(qword_ptr(r14 + offset))?;
+                self.memory_access(size, convention, offset_of!(MemoryAccessCallbacks, read))?;
             }
             Instruction::StoreMemory {
                 size, convention, ..
-            } => {
-                self.memory_arguments(size, convention)?;
-
-                let offset = offset_of!(MemoryCallbacks, store) as i32;
-
-                self.code.call(qword_ptr(r14 + offset))?;
-            }
+            } => self.memory_access(size, convention, offset_of!(MemoryAccessCallbacks, write))?,
             Instruction::Call {
                 address,
                 return_bits,

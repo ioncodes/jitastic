@@ -73,7 +73,7 @@ fn main() {
     let allocate = start.elapsed();
 
     let start = Instant::now();
-    let code = x64::assemble(machine, &allocation, x64::CallingConvention::native())
+    let code = x64::assemble(machine, &allocation, x64::CallingConvention::native(), None)
         .expect("cannot assemble hello_world");
     let assemble = start.elapsed();
 

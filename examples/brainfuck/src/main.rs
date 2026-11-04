@@ -4,7 +4,7 @@ mod timings;
 use std::time::Instant;
 
 use frontend::{BrainfuckFrontend, Context, TAPE_SIZE};
-use jit_gir::{BlockBuilder, Frontend, MemoryRegion};
+use jit_gir::{BlockBuilder, Frontend, MemoryAccess, MemoryAccessCallbacks, MemoryRegion};
 use timings::Timings;
 
 const DEFAULT_PROGRAM: &[u8] = b"
@@ -63,11 +63,12 @@ fn main() {
     }
 
     let mut tape = vec![0u8; TAPE_SIZE as usize];
-    let callbacks = x64::MemoryCallbacks {
-        user: tape.as_mut_ptr(),
-        load: load_tape,
-        store: store_tape,
-    };
+    let access = MemoryAccess::Callbacks(MemoryAccessCallbacks {
+        user_context: tape.as_mut_ptr(),
+        read: load_tape,
+        write: store_tape,
+    });
+    let MemoryAccess::Callbacks(callbacks) = &access;
 
     let end = program.len() as u64;
     let mut context = Context::default();
@@ -103,8 +104,13 @@ fn main() {
             block_timings.allocate = start.elapsed();
 
             let start = Instant::now();
-            let code = x64::assemble(machine, &allocation, x64::CallingConvention::native())
-                .expect("cannot assemble brainfuck block");
+            let code = x64::assemble(
+                machine,
+                &allocation,
+                x64::CallingConvention::native(),
+                Some(&access),
+            )
+            .expect("cannot assemble brainfuck block");
             block_timings.assemble = start.elapsed();
 
             #[cfg(feature = "dump")]
@@ -129,7 +135,7 @@ fn main() {
             unsafe { std::mem::transmute::<*const u8, x64::EntryPoint>(entry) }
         });
 
-        unsafe { entry((&raw mut context).cast(), &callbacks) };
+        unsafe { entry((&raw mut context).cast(), callbacks) };
     }
 
     let elapsed = started.elapsed();
