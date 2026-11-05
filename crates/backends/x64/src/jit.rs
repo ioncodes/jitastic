@@ -16,7 +16,7 @@ use jit_rt::{CodeArena, DataMemory, MemoryAccess};
 use crate::emit::{assemble_linked, assemble_standalone};
 use crate::link::{
     self, DISPATCH_SLOTS, DispatchEntry, DispatchTable, EntryCell, LinkEnvironment, LinkTable,
-    LinkedEntry, Patch, Registers, ReturnRing, RunContext, RunEntry, RunResult, SiteCells,
+    LinkedEntry, Patch, Registers, ReturnRing, RunContext, RunEntry, SiteCells,
 };
 use crate::{
     AssemblyError, CallingConvention, ContextSlot, EntryPoint, Instruction, LowerError, Lowerer,
@@ -26,6 +26,7 @@ use crate::{
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub access: MemoryAccess,
+    pub linking: bool,
     pub arena_capacity: usize,
     pub max_block_instructions: usize,
     pub optimizations: Optimizations,
@@ -37,6 +38,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             access: MemoryAccess::Direct,
+            linking: true,
             arena_capacity: 16 << 20,
             max_block_instructions: 64,
             optimizations: Optimizations::default(),
@@ -390,7 +392,6 @@ impl<'g, S> Compiler<'g, S> {
             self.pipeline.machine(),
             &self.pipeline.allocation,
             CallingConvention::native(),
-            address,
             registers,
             environment,
         )?;
@@ -498,14 +499,13 @@ impl<'a, F: Frontend> Jit<'a, F> {
         &table[(address >> self.compiler.config.dispatch_shift) as usize % DISPATCH_SLOTS]
     }
 
-    pub fn run_linked(
+    pub fn run(
         &mut self,
         code: &dyn GuestMem,
         address: u64,
         state: &mut F::State,
         memory: DataMemory<'_>,
-        max_blocks: u64,
-    ) -> Result<RunResult, JitError> {
+    ) -> Result<(), JitError> {
         if self.poisoned {
             return Err(JitError::CacheUnavailable);
         }
@@ -518,11 +518,9 @@ impl<'a, F: Frontend> Jit<'a, F> {
             _ => (ptr::null_mut(), 0),
         };
 
-        let mut remaining = max_blocks;
         let mut next = address;
-        let mut dispatches = 0;
 
-        while remaining != 0 {
+        loop {
             let address = next;
             let dispatch = self.dispatch_entry(address);
 
@@ -541,26 +539,18 @@ impl<'a, F: Frontend> Jit<'a, F> {
             }
 
             let mut context = RunContext {
-                remaining,
                 next: address,
                 status: link::CONTINUE,
                 exit: self.exit,
                 dispatch: self.dispatch.as_ptr().cast(),
             };
 
-            dispatches += 1;
-
             unsafe { (self.enter)(ptr::from_mut(state).cast(), memory, &mut context, entry) };
 
-            remaining = context.remaining;
             next = context.next;
 
             if context.status == link::EXIT {
-                return Ok(RunResult {
-                    next: None,
-                    blocks: max_blocks - remaining,
-                    dispatches,
-                });
+                return Ok(());
             }
 
             if let Some(pc) = self.compiler.pc {
@@ -575,12 +565,6 @@ impl<'a, F: Frontend> Jit<'a, F> {
                 }
             }
         }
-
-        Ok(RunResult {
-            next: Some(next),
-            blocks: max_blocks - remaining,
-            dispatches,
-        })
     }
 
     #[cold]
@@ -595,6 +579,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
                     .ok_or(JitError::Translate(address))?;
 
                 let mut environment = LinkEnvironment {
+                    linking: self.compiler.config.linking,
                     links: &mut self.links,
                     cells: &mut self.cells,
                     ring: self.ring.as_ptr(),

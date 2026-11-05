@@ -37,33 +37,17 @@ fn main() {
     let mut jit = Jit::new(&frontend, config).expect("cannot create the JIT");
     let mut tape = vec![0u8; TAPE_SIZE as usize];
     let mut context = Context::default();
-    let mut address = 0;
-    let mut executed = 0;
     let started = Instant::now();
 
-    while address < frontend.end() {
-        let result = jit
-            .run_linked(
-                &memory,
-                address,
-                &mut context,
-                DataMemory::Direct(&mut tape),
-                4096,
-            )
+    if frontend.end() != 0 {
+        jit.run(&memory, 0, &mut context, DataMemory::Direct(&mut tape))
             .unwrap_or_else(|error| panic!("{error}"));
-
-        executed += result.blocks;
-
-        match result.next {
-            Some(next) => address = next,
-            None => break,
-        }
     }
 
     let elapsed = started.elapsed();
 
     eprintln!(
-        "Compiled {} ops into {} blocks, executed {executed} blocks.",
+        "Compiled {} ops into {} blocks.",
         program.len(),
         jit.block_count()
     );

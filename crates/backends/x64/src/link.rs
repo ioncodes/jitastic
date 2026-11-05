@@ -42,7 +42,6 @@ struct Stubs {
     exit: Vec<u8>,
     successor: Vec<u8>,
     successor_target: usize,
-    exhausted: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -50,7 +49,6 @@ pub(crate) struct Registers {
     pub context: u8,
     pub memory: u8,
     pub run: u8,
-    pub budget: u8,
     pub fields: Vec<PinnedField>,
     pub allocatable: Vec<PhysicalRegister>,
     stubs: Option<Stubs>,
@@ -64,7 +62,6 @@ impl Registers {
             context: 15,
             memory: 14,
             run: 13,
-            budget: 12,
             fields,
             allocatable,
             stubs: None,
@@ -77,7 +74,6 @@ impl Registers {
             context: 15,
             memory: 14,
             run: 13,
-            budget: 12,
             fields,
             allocatable,
             stubs: None,
@@ -88,21 +84,12 @@ impl Registers {
         Ok(registers)
     }
 
-    pub fn exit_stub(
-        &self,
-        bytes: &mut Vec<u8>,
-        next: Option<u64>,
-        exhausted: bool,
-    ) -> Result<(), AssemblyError> {
+    pub fn exit_stub(&self, bytes: &mut Vec<u8>, next: Option<u64>) -> Result<(), AssemblyError> {
         let Some(stubs) = &self.stubs else {
             return Err(AssemblyError(
                 "exit stubs are only available for linked code".into(),
             ));
         };
-
-        if exhausted {
-            bytes.extend_from_slice(&stubs.exhausted);
-        }
 
         match next {
             Some(next) => {
@@ -135,7 +122,6 @@ fn unpinned(registers: &[PhysicalRegister], fields: &[PinnedField]) -> Vec<Physi
 impl Stubs {
     fn new(registers: &Registers) -> Result<Self, AssemblyError> {
         let run = GPR64[usize::from(registers.run)];
-        let budget = GPR64[usize::from(registers.budget)];
         let status = offset_of!(RunContext, status) as i32;
         let exit = offset_of!(RunContext, exit) as i32;
         let next = offset_of!(RunContext, next) as i32;
@@ -160,14 +146,10 @@ impl Stubs {
             .position(|window| window == placeholder)
             .ok_or_else(|| AssemblyError("successor stub lost its target".into()))?;
 
-        code.reset();
-        code.inc(budget)?;
-
         Ok(Self {
             exit: exit_stub,
             successor,
             successor_target,
-            exhausted: code.assemble(0)?,
         })
     }
 }
@@ -276,6 +258,7 @@ impl Drop for SiteCells {
 }
 
 pub(crate) struct LinkEnvironment<'a> {
+    pub linking: bool,
     pub links: &'a mut LinkTable,
     pub cells: &'a mut SiteCells,
     pub ring: *const ReturnRing,
@@ -338,29 +321,19 @@ pub(crate) struct LinkedCode {
 
 #[repr(C)]
 pub(crate) struct RunContext {
-    pub remaining: u64,
     pub next: u64,
     pub status: u64,
     pub exit: *const u8,
     pub dispatch: *const DispatchEntry,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RunResult {
-    pub next: Option<u64>,
-    pub blocks: u64,
-    pub dispatches: u64,
-}
-
 pub(crate) fn trampoline(
     convention: CallingConvention,
     registers: &Registers,
 ) -> Result<(Vec<u8>, usize), AssemblyError> {
-    let remaining = offset_of!(RunContext, remaining) as i32;
     let context = GPR64[usize::from(registers.context)];
     let memory = GPR64[usize::from(registers.memory)];
     let run = GPR64[usize::from(registers.run)];
-    let budget = GPR64[usize::from(registers.budget)];
 
     let (saved, arguments): (&[AsmRegister64], [AsmRegister64; 4]) = match convention {
         CallingConvention::Windows => (
@@ -387,7 +360,6 @@ pub(crate) fn trampoline(
         load_field(&mut code, registers.context, field)?;
     }
 
-    code.mov(budget, qword_ptr(run + remaining))?;
     code.jmp(r11)?;
 
     let mut bytes = code.assemble(0)?;
@@ -399,7 +371,6 @@ pub(crate) fn trampoline(
         store_field(&mut code, registers.context, field)?;
     }
 
-    code.mov(qword_ptr(run + remaining), budget)?;
     code.add(rsp, FRAME_SIZE)?;
 
     for &register in saved.iter().rev() {

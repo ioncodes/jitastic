@@ -11,7 +11,6 @@ mod disasm;
 pub use emit::*;
 pub use instruction::*;
 pub use jit::*;
-pub use link::RunResult;
 pub use lower::*;
 
 #[cfg(feature = "disasm")]

@@ -103,7 +103,7 @@ pub fn assemble(
     convention: CallingConvention,
 ) -> Result<Vec<u8>, AssemblyError> {
     let registers = Registers::standalone(Vec::new());
-    let code = assemble_inner(function, allocation, convention, None, &registers, None)?;
+    let code = assemble_inner(function, allocation, convention, &registers, None)?;
     Ok(code.bytes)
 }
 
@@ -113,7 +113,7 @@ pub(crate) fn assemble_standalone(
     convention: CallingConvention,
     registers: &Registers,
 ) -> Result<Vec<u8>, AssemblyError> {
-    let code = assemble_inner(function, allocation, convention, None, registers, None)?;
+    let code = assemble_inner(function, allocation, convention, registers, None)?;
     Ok(code.bytes)
 }
 
@@ -121,7 +121,6 @@ pub(crate) fn assemble_linked(
     function: &MachineFunction<Instruction>,
     allocation: &Allocation,
     convention: CallingConvention,
-    address: u64,
     registers: &Registers,
     environment: &mut LinkEnvironment<'_>,
 ) -> Result<LinkedCode, AssemblyError> {
@@ -129,7 +128,6 @@ pub(crate) fn assemble_linked(
         function,
         allocation,
         convention,
-        Some(address),
         registers,
         Some(environment),
     )
@@ -139,10 +137,10 @@ fn assemble_inner(
     function: &MachineFunction<Instruction>,
     allocation: &Allocation,
     convention: CallingConvention,
-    linked: Option<u64>,
     registers: &Registers,
     environment: Option<&mut LinkEnvironment<'_>>,
 ) -> Result<LinkedCode, AssemblyError> {
+    let linked = environment.is_some();
     let spill_slots = allocation.spill_slots();
 
     if spill_slots.contains(&RegisterClass::Float) {
@@ -183,7 +181,7 @@ fn assemble_inner(
         }
     }
 
-    let saved: Vec<_> = if linked.is_none() {
+    let saved: Vec<_> = if !linked {
         let clobbers = convention.clobbers();
 
         used.iter()
@@ -201,7 +199,7 @@ fn assemble_inner(
 
     let spill_bytes = spill_slots.len() * 8;
 
-    if linked.is_some() && spill_base + spill_bytes > link::FRAME_SIZE as usize {
+    if linked && spill_base + spill_bytes > link::FRAME_SIZE as usize {
         return Err(AssemblyError(
             "linked spills exceed the shared frame".into(),
         ));
@@ -210,7 +208,7 @@ fn assemble_inner(
     let pushed = saved.len() * 8;
     let frame = (spill_base + spill_bytes + pushed + 8).next_multiple_of(16) - pushed - 8;
 
-    if linked.is_none() && frame >= 4096 {
+    if !linked && frame >= 4096 {
         return Err(AssemblyError(
             "stack frames requiring stack probes are not supported yet".into(),
         ));
@@ -229,17 +227,11 @@ fn assemble_inner(
         spill_base: spill_base as i32,
         spill_count: spill_slots.len(),
         remaining: function.instructions.len(),
-        linked: linked.is_some(),
+        linked,
         edges: Vec::new(),
     };
 
-    let budget_fixup = if linked.is_some() {
-        assembler
-            .code
-            .sub(GPR64[usize::from(registers.budget)], 1)?;
-
-        Some(assembler.branch(Code::Jb_rel32_64)?)
-    } else {
+    if !linked {
         for &register in &saved {
             assembler.code.push(register)?;
         }
@@ -265,9 +257,7 @@ fn assemble_inner(
         for field in &registers.fields {
             link::load_field(&mut assembler.code, registers.context, field)?;
         }
-
-        None
-    };
+    }
 
     jit_mir::emit(function, allocation, &mut assembler)
         .map_err(|error| AssemblyError(error.to_string()))?;
@@ -276,7 +266,7 @@ fn assemble_inner(
 
     let epilogue = assembler.length;
 
-    if linked.is_none() {
+    if !linked {
         for field in &registers.fields {
             link::store_field(&mut assembler.code, registers.context, field)?;
         }
@@ -296,33 +286,30 @@ fn assemble_inner(
     let mut bytes = assembler.encoder.take_buffer();
     let returns = matches!(function.instructions.last(), Some(Instruction::Return));
 
-    if linked.is_some() && (!assembler.fixups.is_empty() || returns) {
-        registers.exit_stub(&mut bytes, None, false)?;
+    if linked && (!assembler.fixups.is_empty() || returns) {
+        registers.exit_stub(&mut bytes, None)?;
     }
 
     for fixup in assembler.fixups {
         fix_relative(&mut bytes, fixup, epilogue)?;
     }
 
-    if let (Some(fixup), Some(address)) = (budget_fixup, linked) {
-        let target = bytes.len();
-
-        registers.exit_stub(&mut bytes, Some(address), true)?;
-        fix_relative(&mut bytes, fixup, target)?;
-    }
-
+    let linking = matches!(&assembler.environment, Some(environment) if environment.linking);
     let mut edges = Vec::with_capacity(assembler.edges.len());
 
     for (displacement, target, pc) in assembler.edges {
         let unresolved = bytes.len();
 
-        if linked.is_some() {
-            registers.exit_stub(&mut bytes, Some(target), false)?;
-            edges.push(Relocation {
-                displacement,
-                target,
-                unresolved,
-            });
+        if linked {
+            registers.exit_stub(&mut bytes, Some(target))?;
+
+            if linking {
+                edges.push(Relocation {
+                    displacement,
+                    target,
+                    unresolved,
+                });
+            }
         } else {
             let pc = pc.expect("standalone jumps were checked for a program counter");
             let context = GPR64[usize::from(registers.context)];
@@ -426,78 +413,82 @@ impl Assembler<'_, '_> {
             return Err(AssemblyError("indirect jumps require linked code".into()));
         };
 
-        let empty = environment.empty;
-        let cell = environment.cells.allocate(empty) as u64;
-        let ring_address = environment.ring as u64;
-        let shift = environment.dispatch_shift;
-
-        let [first, second] = self.scratches(target)?;
         let run = GPR64[usize::from(self.registers.run)];
-        let tag = offset_of!(DispatchEntry, tag) as i32;
-        let link = offset_of!(DispatchEntry, link) as i32;
-        let entries = offset_of!(ReturnRing, entries) as i32;
         let next = offset_of!(RunContext, next) as i32;
         let status = offset_of!(RunContext, status) as i32;
         let exit = offset_of!(RunContext, exit) as i32;
-        let dispatch = offset_of!(RunContext, dispatch) as i32;
+        let address = GPR64[target];
 
         let mut code = CodeAssembler::new(64)?;
-        let mut miss = code.create_label();
-        let mut tier2 = code.create_label();
-        let mut leave = code.create_label();
 
         if bits == 32 {
             code.mov(GPR32[target], GPR32[target])?;
         }
 
-        let address = GPR64[target];
+        if environment.linking {
+            let empty = environment.empty;
+            let cell = environment.cells.allocate(empty) as u64;
+            let ring_address = environment.ring as u64;
+            let shift = environment.dispatch_shift;
 
-        if ring {
-            code.mov(first, ring_address)?;
-            code.mov(r11, qword_ptr(first))?;
-            code.shl(r11, 4)?;
-            code.cmp(qword_ptr(first + r11 + (entries + tag)), address)?;
-            code.jne(miss)?;
-            code.mov(r11, qword_ptr(first + r11 + (entries + link)))?;
+            let [first, second] = self.scratches(target)?;
+            let tag = offset_of!(DispatchEntry, tag) as i32;
+            let link = offset_of!(DispatchEntry, link) as i32;
+            let entries = offset_of!(ReturnRing, entries) as i32;
+            let dispatch = offset_of!(RunContext, dispatch) as i32;
+
+            let mut miss = code.create_label();
+            let mut tier2 = code.create_label();
+            let mut leave = code.create_label();
+
+            if ring {
+                code.mov(first, ring_address)?;
+                code.mov(r11, qword_ptr(first))?;
+                code.shl(r11, 4)?;
+                code.cmp(qword_ptr(first + r11 + (entries + tag)), address)?;
+                code.jne(miss)?;
+                code.mov(r11, qword_ptr(first + r11 + (entries + link)))?;
+                code.mov(r11, qword_ptr(r11))?;
+                code.test(r11, r11)?;
+                code.jz(miss)?;
+                code.sub(qword_ptr(first), 1)?;
+                code.and(qword_ptr(first), RETURN_SLOTS as i32 - 1)?;
+                code.jmp(r11)?;
+                code.set_label(&mut miss)?;
+            }
+
+            code.mov(second, cell)?;
+            code.cmp(qword_ptr(second + tag), address)?;
+            code.jne(tier2)?;
+            code.mov(r11, qword_ptr(second + link))?;
             code.mov(r11, qword_ptr(r11))?;
             code.test(r11, r11)?;
-            code.jz(miss)?;
-            code.sub(qword_ptr(first), 1)?;
-            code.and(qword_ptr(first), RETURN_SLOTS as i32 - 1)?;
+            code.jz(tier2)?;
             code.jmp(r11)?;
-            code.set_label(&mut miss)?;
+
+            code.set_label(&mut tier2)?;
+            code.mov(r11, address)?;
+
+            if shift != 0 {
+                code.shr(r11, shift)?;
+            }
+
+            code.and(r11d, DISPATCH_SLOTS as i32 - 1)?;
+            code.shl(r11, 4)?;
+            code.add(r11, qword_ptr(run + dispatch))?;
+            code.cmp(qword_ptr(r11 + tag), address)?;
+            code.jne(leave)?;
+            code.mov(r11, qword_ptr(r11 + link))?;
+            code.mov(qword_ptr(second + tag), address)?;
+            code.mov(qword_ptr(second + link), r11)?;
+            code.mov(r11, qword_ptr(r11))?;
+            code.test(r11, r11)?;
+            code.jz(leave)?;
+            code.jmp(r11)?;
+
+            code.set_label(&mut leave)?;
         }
 
-        code.mov(second, cell)?;
-        code.cmp(qword_ptr(second + tag), address)?;
-        code.jne(tier2)?;
-        code.mov(r11, qword_ptr(second + link))?;
-        code.mov(r11, qword_ptr(r11))?;
-        code.test(r11, r11)?;
-        code.jz(tier2)?;
-        code.jmp(r11)?;
-
-        code.set_label(&mut tier2)?;
-        code.mov(r11, address)?;
-
-        if shift != 0 {
-            code.shr(r11, shift)?;
-        }
-
-        code.and(r11d, DISPATCH_SLOTS as i32 - 1)?;
-        code.shl(r11, 4)?;
-        code.add(r11, qword_ptr(run + dispatch))?;
-        code.cmp(qword_ptr(r11 + tag), address)?;
-        code.jne(leave)?;
-        code.mov(r11, qword_ptr(r11 + link))?;
-        code.mov(qword_ptr(second + tag), address)?;
-        code.mov(qword_ptr(second + link), r11)?;
-        code.mov(r11, qword_ptr(r11))?;
-        code.test(r11, r11)?;
-        code.jz(leave)?;
-        code.jmp(r11)?;
-
-        code.set_label(&mut leave)?;
         code.mov(qword_ptr(run + next), address)?;
         code.mov(qword_ptr(run + status), link::CONTINUE as i32)?;
         code.jmp(qword_ptr(run + exit))?;
@@ -511,6 +502,10 @@ impl Assembler<'_, '_> {
                 "return stack pushes require linked code".into(),
             ));
         };
+
+        if !environment.linking {
+            return Ok(());
+        }
 
         let ring = environment.ring as u64;
         let cell = environment.links.entry(address).or_default().entry.as_ptr() as u64;
