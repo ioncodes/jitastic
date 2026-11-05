@@ -562,4 +562,39 @@ impl<'a> FunctionBuilder<'a> {
         self.jump_if(condition, taken);
         self.jump(fallthrough);
     }
+
+    fn jump_dynamic(&mut self, opcode: Opcode, target: Value) {
+        let ty = self.function.value_type(target);
+
+        assert!(
+            matches!(ty, Type::I32 | Type::I64),
+            "expected an integer jump target"
+        );
+
+        if let Some(pc) = self.program_counter {
+            assert_eq!(
+                ty,
+                self.layout.slot(pc).ty,
+                "jump target type differs from the program counter"
+            );
+        }
+
+        self.write_back(true);
+        self.function
+            .push(opcode, Type::Void, [target, Value::NONE], 0);
+    }
+
+    pub fn jump_indirect(&mut self, target: Value) {
+        self.jump_dynamic(Opcode::JumpIndirect, target);
+    }
+
+    pub fn jump_return(&mut self, target: Value) {
+        self.jump_dynamic(Opcode::JumpReturn, target);
+    }
+
+    pub fn push_return(&mut self, address: u64) {
+        let index = self.function.push_target(address);
+        self.function
+            .push(Opcode::PushReturn, Type::Void, [Value::NONE; 2], index);
+    }
 }

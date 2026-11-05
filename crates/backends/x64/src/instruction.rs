@@ -239,6 +239,18 @@ pub enum Instruction {
         target: u64,
         pc: Option<ContextSlot>,
     },
+    JumpIndirect {
+        target: VirtualRegister,
+        bits: u32,
+    },
+    JumpReturn {
+        target: VirtualRegister,
+        bits: u32,
+    },
+    PushReturn {
+        address: u64,
+        scratch: VirtualRegister,
+    },
 }
 
 impl MachineInstruction for Instruction {
@@ -370,6 +382,10 @@ impl MachineInstruction for Instruction {
                 condition.operands(&mut visit);
             }
             Self::JumpIfMemory { address, .. } => visit(Operand::Use(address)),
+            Self::JumpIndirect { target, .. } | Self::JumpReturn { target, .. } => {
+                visit(Operand::Use(target))
+            }
+            Self::PushReturn { scratch, .. } => visit(Operand::Definition(scratch)),
             Self::Return | Self::Jump { .. } => {}
         }
     }
@@ -549,6 +565,11 @@ impl fmt::Display for Instruction {
                 "jump_if_memory.{size} [memory + {address}] {condition} 0, 0x{target:x}"
             ),
             Self::Jump { target, .. } => write!(f, "jump 0x{target:x}"),
+            Self::JumpIndirect { target, bits } => write!(f, "jump_indirect{bits} {target}"),
+            Self::JumpReturn { target, bits } => write!(f, "jump_return{bits} {target}"),
+            Self::PushReturn { address, scratch } => {
+                write!(f, "push_return 0x{address:x}, scratch {scratch}")
+            }
         }
     }
 }

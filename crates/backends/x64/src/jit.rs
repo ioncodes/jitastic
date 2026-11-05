@@ -3,7 +3,7 @@ use std::collections::hash_map::Entry;
 use std::fmt;
 use std::io;
 use std::marker::PhantomData;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
 use jit_gir::{
@@ -15,7 +15,8 @@ use jit_rt::{CodeArena, DataMemory, MemoryAccess};
 
 use crate::emit::{assemble_linked, assemble_standalone};
 use crate::link::{
-    self, LinkTable, LinkedEntry, Patch, Registers, RunContext, RunEntry, RunResult,
+    self, DISPATCH_SLOTS, DispatchEntry, DispatchTable, EntryCell, LinkEnvironment, LinkTable,
+    LinkedEntry, Patch, Registers, ReturnRing, RunContext, RunEntry, RunResult, SiteCells,
 };
 use crate::{
     AssemblyError, CallingConvention, ContextSlot, EntryPoint, Instruction, LowerError, Lowerer,
@@ -29,6 +30,7 @@ pub struct Config {
     pub max_block_instructions: usize,
     pub optimizations: Optimizations,
     pub pinned: SlotSet,
+    pub dispatch_shift: u32,
 }
 
 impl Default for Config {
@@ -39,6 +41,7 @@ impl Default for Config {
             max_block_instructions: 64,
             optimizations: Optimizations::default(),
             pinned: SlotSet::empty(),
+            dispatch_shift: 0,
         }
     }
 }
@@ -379,7 +382,7 @@ impl<'g, S> Compiler<'g, S> {
         function: &Function,
         address: u64,
         registers: &Registers,
-        links: &mut LinkTable,
+        environment: &mut LinkEnvironment<'_>,
     ) -> Result<LinkedBlock, JitError> {
         self.pipeline.run(self.guest, registers, function)?;
 
@@ -389,8 +392,10 @@ impl<'g, S> Compiler<'g, S> {
             CallingConvention::native(),
             address,
             registers,
+            environment,
         )?;
         let entry = self.arena.allocate(&code.bytes)?;
+        let links = &mut *environment.links;
 
         for edge in code.edges {
             let patch = Patch {
@@ -398,10 +403,11 @@ impl<'g, S> Compiler<'g, S> {
                 unresolved: unsafe { entry.add(edge.unresolved) },
             };
             let target = links.entry(edge.target).or_default();
+            let resolved = target.cell().entry.get();
 
-            if !target.entry.is_null() {
+            if !resolved.is_null() {
                 patch
-                    .apply(&self.arena, target.entry)
+                    .apply(&self.arena, resolved)
                     .map_err(JitError::Patch)?;
             }
 
@@ -414,7 +420,7 @@ impl<'g, S> Compiler<'g, S> {
             patch.apply(&self.arena, entry).map_err(JitError::Patch)?;
         }
 
-        target.entry = entry;
+        target.cell().entry.set(entry);
 
         Ok(LinkedBlock {
             entry,
@@ -436,14 +442,15 @@ fn overlaps(slots: &[SlotLayout], index: usize) -> bool {
     })
 }
 
-const DISPATCH_SLOTS: usize = 4096;
-
 pub struct Jit<'a, F: Frontend> {
     builder: BlockBuilder<'a, F>,
     compiler: Compiler<'a, F::State>,
     registers: Registers,
     lookup: HashMap<u64, LinkedBlock>,
-    dispatch: Box<[Option<(u64, LinkedBlock)>; DISPATCH_SLOTS]>,
+    empty: NonNull<EntryCell>,
+    dispatch: NonNull<DispatchTable>,
+    cells: SiteCells,
+    ring: NonNull<ReturnRing>,
     links: LinkTable,
     enter: RunEntry,
     exit: *const u8,
@@ -463,18 +470,32 @@ impl<'a, F: Frontend> Jit<'a, F> {
             optimizations.forward_stores = false;
         }
 
+        let empty = EntryCell::allocate();
+        let table: Box<DispatchTable> = Box::new(std::array::from_fn(|_| {
+            DispatchEntry::empty(empty.as_ptr())
+        }));
+
         Ok(Self {
             builder: BlockBuilder::new(frontend, config.max_block_instructions, optimizations),
             compiler,
             registers,
             lookup: HashMap::new(),
-            dispatch: Box::new([None; DISPATCH_SLOTS]),
+            empty,
+            dispatch: NonNull::from(Box::leak(table)),
+            cells: SiteCells::default(),
+            ring: ReturnRing::allocate(empty.as_ptr()),
             links: HashMap::new(),
             enter,
             exit,
             required_memory: 0,
             poisoned: false,
         })
+    }
+
+    fn dispatch_entry(&self, address: u64) -> &DispatchEntry {
+        let table = unsafe { self.dispatch.as_ref() };
+
+        &table[(address >> self.compiler.config.dispatch_shift) as usize % DISPATCH_SLOTS]
     }
 
     pub fn run_linked(
@@ -499,15 +520,21 @@ impl<'a, F: Frontend> Jit<'a, F> {
 
         let mut remaining = max_blocks;
         let mut next = address;
+        let mut dispatches = 0;
 
         while remaining != 0 {
             let address = next;
-            let slot = address as usize % DISPATCH_SLOTS;
+            let dispatch = self.dispatch_entry(address);
 
-            let block = match self.dispatch[slot] {
-                Some((tag, entry)) if tag == address => entry,
-                _ => self.miss(code, address, slot)?,
-            };
+            let mut entry = ptr::null();
+
+            if dispatch.tag.get() == address {
+                entry = unsafe { (*dispatch.link.get()).entry.get() };
+            }
+
+            if entry.is_null() {
+                entry = self.miss(code, address)?.entry;
+            }
 
             if self.required_memory > memory_limit {
                 return Err(JitError::Memory(address));
@@ -518,16 +545,12 @@ impl<'a, F: Frontend> Jit<'a, F> {
                 next: address,
                 status: link::CONTINUE,
                 exit: self.exit,
+                dispatch: self.dispatch.as_ptr().cast(),
             };
 
-            unsafe {
-                (self.enter)(
-                    ptr::from_mut(state).cast(),
-                    memory,
-                    &mut context,
-                    block.entry,
-                )
-            };
+            dispatches += 1;
+
+            unsafe { (self.enter)(ptr::from_mut(state).cast(), memory, &mut context, entry) };
 
             remaining = context.remaining;
             next = context.next;
@@ -536,6 +559,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
                 return Ok(RunResult {
                     next: None,
                     blocks: max_blocks - remaining,
+                    dispatches,
                 });
             }
 
@@ -555,17 +579,13 @@ impl<'a, F: Frontend> Jit<'a, F> {
         Ok(RunResult {
             next: Some(next),
             blocks: max_blocks - remaining,
+            dispatches,
         })
     }
 
     #[cold]
     #[inline(never)]
-    fn miss(
-        &mut self,
-        code: &dyn GuestMem,
-        address: u64,
-        slot: usize,
-    ) -> Result<LinkedBlock, JitError> {
+    fn miss(&mut self, code: &dyn GuestMem, address: u64) -> Result<LinkedBlock, JitError> {
         let compiled = match self.lookup.entry(address) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
@@ -574,9 +594,17 @@ impl<'a, F: Frontend> Jit<'a, F> {
                     .build(code, address)
                     .ok_or(JitError::Translate(address))?;
 
+                let mut environment = LinkEnvironment {
+                    links: &mut self.links,
+                    cells: &mut self.cells,
+                    ring: self.ring.as_ptr(),
+                    empty: self.empty.as_ptr(),
+                    dispatch_shift: self.compiler.config.dispatch_shift,
+                };
+
                 let compiled = self
                     .compiler
-                    .compile_linked(block.function, address, &self.registers, &mut self.links)
+                    .compile_linked(block.function, address, &self.registers, &mut environment)
                     .inspect_err(|error| {
                         if matches!(error, JitError::Patch(_)) {
                             self.poisoned = true;
@@ -589,7 +617,10 @@ impl<'a, F: Frontend> Jit<'a, F> {
             }
         };
 
-        self.dispatch[slot] = Some((address, compiled));
+        let link = self.links.entry(address).or_default().entry.as_ptr();
+        let dispatch = self.dispatch_entry(address);
+        dispatch.tag.set(address);
+        dispatch.link.set(link);
 
         Ok(compiled)
     }
@@ -603,7 +634,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
             return Err(JitError::CacheUnavailable);
         }
 
-        self.miss(code, address, address as usize % DISPATCH_SLOTS)?;
+        self.miss(code, address)?;
 
         Ok(())
     }
@@ -656,15 +687,15 @@ impl<'a, F: Frontend> Jit<'a, F> {
                     })?;
             }
 
-            link.entry = ptr::null();
+            link.cell().entry.set(ptr::null());
         }
 
         self.lookup.remove(&address);
 
-        let slot = address as usize % DISPATCH_SLOTS;
+        let dispatch = self.dispatch_entry(address);
 
-        if self.dispatch[slot].is_some_and(|(tag, _)| tag == address) {
-            self.dispatch[slot] = None;
+        if dispatch.tag.get() == address {
+            dispatch.reset(self.empty.as_ptr());
         }
 
         Ok(())
@@ -673,9 +704,16 @@ impl<'a, F: Frontend> Jit<'a, F> {
     pub fn clear(&mut self) -> Result<(), JitError> {
         let arena = Rc::new(CodeArena::new(self.compiler.config.arena_capacity)?);
         let (enter, exit) = create_trampoline(&arena, &self.registers)?;
+        let empty = self.empty.as_ptr();
 
         self.lookup.clear();
-        self.dispatch.fill(None);
+
+        for entry in unsafe { self.dispatch.as_ref() } {
+            entry.reset(empty);
+        }
+
+        unsafe { self.ring.as_ref() }.reset(empty);
+        self.cells.clear();
         self.links.clear();
         self.compiler.arena = arena;
         self.enter = enter;
@@ -684,5 +722,18 @@ impl<'a, F: Frontend> Jit<'a, F> {
         self.poisoned = false;
 
         Ok(())
+    }
+}
+
+impl<F: Frontend> Drop for Jit<'_, F> {
+    fn drop(&mut self) {
+        self.links.clear();
+        self.cells.clear();
+
+        unsafe {
+            drop(Box::from_raw(self.dispatch.as_ptr()));
+            drop(Box::from_raw(self.ring.as_ptr()));
+            drop(Box::from_raw(self.empty.as_ptr()));
+        }
     }
 }

@@ -771,6 +771,44 @@ impl Lowerer {
                         })
                     }
                 }
+                Opcode::JumpIndirect | Opcode::JumpReturn => {
+                    if index + 1 != function.instructions.len() {
+                        return Err(self.error("indirect jump must be the last instruction"));
+                    }
+
+                    if instruction.ty != Type::Void {
+                        return Err(self.error("indirect jump cannot produce a value"));
+                    }
+
+                    let ty = self.value_type(function, a)?;
+
+                    if !matches!(ty, Type::I32 | Type::I64) {
+                        return Err(self.error("indirect jump target must be an integer address"));
+                    }
+
+                    let target = self.register(function, a)?;
+                    let bits = self.bits(ty)?;
+
+                    if instruction.opcode == Opcode::JumpIndirect {
+                        Some(Instruction::JumpIndirect { target, bits })
+                    } else {
+                        Some(Instruction::JumpReturn { target, bits })
+                    }
+                }
+                Opcode::PushReturn => {
+                    let Some(address) = function.jump_target(instruction) else {
+                        return Err(self.error("return address index out of range"));
+                    };
+
+                    if instruction.ty != Type::Void {
+                        return Err(self.error("push_return cannot produce a value"));
+                    }
+
+                    Some(Instruction::PushReturn {
+                        address,
+                        scratch: self.new_register(),
+                    })
+                }
                 opcode => {
                     return Err(self.error(format!("{opcode} lowering is not implemented yet")));
                 }

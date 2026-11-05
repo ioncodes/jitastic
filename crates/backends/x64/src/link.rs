@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::ptr::{self, NonNull};
 
 use iced_x86::code_asm::*;
 use jit_mir::PhysicalRegister;
@@ -170,17 +172,140 @@ impl Stubs {
     }
 }
 
+pub(crate) const DISPATCH_SLOTS: usize = 4096;
+pub(crate) const RETURN_SLOTS: usize = 64;
+const SITE_CHUNK: usize = 256;
+
+#[repr(C)]
+pub(crate) struct EntryCell {
+    pub entry: Cell<LinkedEntry>,
+}
+
+impl EntryCell {
+    pub fn allocate() -> NonNull<Self> {
+        let cell = Box::new(Self {
+            entry: Cell::new(ptr::null()),
+        });
+
+        NonNull::from(Box::leak(cell))
+    }
+}
+
+#[repr(C)]
+pub(crate) struct DispatchEntry {
+    pub tag: Cell<u64>,
+    pub link: Cell<*const EntryCell>,
+}
+
+impl DispatchEntry {
+    pub fn empty(link: *const EntryCell) -> Self {
+        Self {
+            tag: Cell::new(u64::MAX),
+            link: Cell::new(link),
+        }
+    }
+
+    pub fn reset(&self, empty: *const EntryCell) {
+        self.tag.set(u64::MAX);
+        self.link.set(empty);
+    }
+}
+
+pub(crate) type DispatchTable = [DispatchEntry; DISPATCH_SLOTS];
+
+#[repr(C)]
+pub(crate) struct ReturnRing {
+    pub top: Cell<u64>,
+    pub entries: [DispatchEntry; RETURN_SLOTS],
+}
+
+impl ReturnRing {
+    pub fn allocate(empty: *const EntryCell) -> NonNull<Self> {
+        let ring = Box::new(Self {
+            top: Cell::new(0),
+            entries: std::array::from_fn(|_| DispatchEntry::empty(empty)),
+        });
+
+        NonNull::from(Box::leak(ring))
+    }
+
+    pub fn reset(&self, empty: *const EntryCell) {
+        self.top.set(0);
+
+        for entry in &self.entries {
+            entry.reset(empty);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SiteCells {
+    chunks: Vec<NonNull<[DispatchEntry; SITE_CHUNK]>>,
+    used: usize,
+}
+
+impl SiteCells {
+    pub fn allocate(&mut self, empty: *const EntryCell) -> *const DispatchEntry {
+        if self.used == self.chunks.len() * SITE_CHUNK {
+            let chunk = Box::new(std::array::from_fn(|_| DispatchEntry::empty(empty)));
+
+            self.chunks.push(NonNull::from(Box::leak(chunk)));
+        }
+
+        let chunk = unsafe { self.chunks[self.used / SITE_CHUNK].as_ref() };
+        let entry = &chunk[self.used % SITE_CHUNK];
+        self.used += 1;
+        entry.reset(empty);
+
+        entry
+    }
+
+    pub fn clear(&mut self) {
+        for chunk in self.chunks.drain(..) {
+            drop(unsafe { Box::from_raw(chunk.as_ptr()) });
+        }
+
+        self.used = 0;
+    }
+}
+
+impl Drop for SiteCells {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+pub(crate) struct LinkEnvironment<'a> {
+    pub links: &'a mut LinkTable,
+    pub cells: &'a mut SiteCells,
+    pub ring: *const ReturnRing,
+    pub empty: *const EntryCell,
+    pub dispatch_shift: u32,
+}
+
 pub(crate) struct Link {
-    pub entry: LinkedEntry,
+    pub entry: NonNull<EntryCell>,
     pub incoming: Vec<Patch>,
+}
+
+impl Link {
+    pub fn cell(&self) -> &EntryCell {
+        unsafe { self.entry.as_ref() }
+    }
 }
 
 impl Default for Link {
     fn default() -> Self {
         Self {
-            entry: std::ptr::null(),
+            entry: EntryCell::allocate(),
             incoming: Vec::new(),
         }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        drop(unsafe { Box::from_raw(self.entry.as_ptr()) });
     }
 }
 
@@ -217,12 +342,14 @@ pub(crate) struct RunContext {
     pub next: u64,
     pub status: u64,
     pub exit: *const u8,
+    pub dispatch: *const DispatchEntry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunResult {
     pub next: Option<u64>,
     pub blocks: u64,
+    pub dispatches: u64,
 }
 
 pub(crate) fn trampoline(

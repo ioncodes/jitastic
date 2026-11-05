@@ -10,7 +10,10 @@ use jit_mir::{
 };
 use jit_rt::MemoryAccessCallbacks;
 
-use crate::link::{self, LinkedCode, Registers, Relocation};
+use crate::link::{
+    self, DISPATCH_SLOTS, DispatchEntry, LinkEnvironment, LinkedCode, RETURN_SLOTS, Registers,
+    Relocation, ReturnRing, RunContext,
+};
 use crate::{BinaryOperation, CallingConvention, Comparison, ContextSlot, Instruction, Source};
 
 pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 12] = [
@@ -79,13 +82,14 @@ macro_rules! sized {
     };
 }
 
-struct Assembler<'a> {
+struct Assembler<'a, 'e> {
     code: CodeAssembler,
     encoder: Encoder,
     length: usize,
     fixups: Vec<usize>,
     convention: CallingConvention,
     registers: &'a Registers,
+    environment: Option<&'a mut LinkEnvironment<'e>>,
     spill_base: i32,
     spill_count: usize,
     remaining: usize,
@@ -99,7 +103,7 @@ pub fn assemble(
     convention: CallingConvention,
 ) -> Result<Vec<u8>, AssemblyError> {
     let registers = Registers::standalone(Vec::new());
-    let code = assemble_inner(function, allocation, convention, None, &registers)?;
+    let code = assemble_inner(function, allocation, convention, None, &registers, None)?;
     Ok(code.bytes)
 }
 
@@ -109,7 +113,7 @@ pub(crate) fn assemble_standalone(
     convention: CallingConvention,
     registers: &Registers,
 ) -> Result<Vec<u8>, AssemblyError> {
-    let code = assemble_inner(function, allocation, convention, None, registers)?;
+    let code = assemble_inner(function, allocation, convention, None, registers, None)?;
     Ok(code.bytes)
 }
 
@@ -119,8 +123,16 @@ pub(crate) fn assemble_linked(
     convention: CallingConvention,
     address: u64,
     registers: &Registers,
+    environment: &mut LinkEnvironment<'_>,
 ) -> Result<LinkedCode, AssemblyError> {
-    assemble_inner(function, allocation, convention, Some(address), registers)
+    assemble_inner(
+        function,
+        allocation,
+        convention,
+        Some(address),
+        registers,
+        Some(environment),
+    )
 }
 
 fn assemble_inner(
@@ -129,6 +141,7 @@ fn assemble_inner(
     convention: CallingConvention,
     linked: Option<u64>,
     registers: &Registers,
+    environment: Option<&mut LinkEnvironment<'_>>,
 ) -> Result<LinkedCode, AssemblyError> {
     let spill_slots = allocation.spill_slots();
 
@@ -212,6 +225,7 @@ fn assemble_inner(
         fixups: Vec::new(),
         convention,
         registers,
+        environment,
         spill_base: spill_base as i32,
         spill_count: spill_slots.len(),
         remaining: function.instructions.len(),
@@ -366,13 +380,155 @@ const fn jump_code(condition: Condition) -> Code {
     }
 }
 
-impl Assembler<'_> {
+impl Assembler<'_, '_> {
     fn flush(&mut self) -> Result<(), AssemblyError> {
         for instruction in self.code.instructions() {
             self.length += self.encoder.encode(instruction, self.length as u64)?;
         }
 
         self.code.reset();
+
+        Ok(())
+    }
+
+    fn append(&mut self, code: &mut CodeAssembler) -> Result<(), AssemblyError> {
+        self.flush()?;
+
+        let bytes = code.assemble(self.length as u64)?;
+
+        for &byte in &bytes {
+            self.encoder.write_u8(byte);
+        }
+
+        self.length += bytes.len();
+
+        Ok(())
+    }
+
+    fn scratches(&self, target: usize) -> Result<[AsmRegister64; 2], AssemblyError> {
+        let mut scratches = Vec::with_capacity(2);
+
+        for register in &self.registers.allocatable {
+            let number = usize::from(register.number());
+
+            if number != target && scratches.len() < 2 {
+                scratches.push(GPR64[number]);
+            }
+        }
+
+        scratches
+            .try_into()
+            .map_err(|_| AssemblyError("not enough scratch registers for an indirect jump".into()))
+    }
+
+    fn jump_indirect(&mut self, target: usize, bits: u32, ring: bool) -> Result<(), AssemblyError> {
+        let Some(environment) = self.environment.as_deref_mut() else {
+            return Err(AssemblyError("indirect jumps require linked code".into()));
+        };
+
+        let empty = environment.empty;
+        let cell = environment.cells.allocate(empty) as u64;
+        let ring_address = environment.ring as u64;
+        let shift = environment.dispatch_shift;
+
+        let [first, second] = self.scratches(target)?;
+        let run = GPR64[usize::from(self.registers.run)];
+        let tag = offset_of!(DispatchEntry, tag) as i32;
+        let link = offset_of!(DispatchEntry, link) as i32;
+        let entries = offset_of!(ReturnRing, entries) as i32;
+        let next = offset_of!(RunContext, next) as i32;
+        let status = offset_of!(RunContext, status) as i32;
+        let exit = offset_of!(RunContext, exit) as i32;
+        let dispatch = offset_of!(RunContext, dispatch) as i32;
+
+        let mut code = CodeAssembler::new(64)?;
+        let mut miss = code.create_label();
+        let mut tier2 = code.create_label();
+        let mut leave = code.create_label();
+
+        if bits == 32 {
+            code.mov(GPR32[target], GPR32[target])?;
+        }
+
+        let address = GPR64[target];
+
+        if ring {
+            code.mov(first, ring_address)?;
+            code.mov(r11, qword_ptr(first))?;
+            code.shl(r11, 4)?;
+            code.cmp(qword_ptr(first + r11 + (entries + tag)), address)?;
+            code.jne(miss)?;
+            code.mov(r11, qword_ptr(first + r11 + (entries + link)))?;
+            code.mov(r11, qword_ptr(r11))?;
+            code.test(r11, r11)?;
+            code.jz(miss)?;
+            code.sub(qword_ptr(first), 1)?;
+            code.and(qword_ptr(first), RETURN_SLOTS as i32 - 1)?;
+            code.jmp(r11)?;
+            code.set_label(&mut miss)?;
+        }
+
+        code.mov(second, cell)?;
+        code.cmp(qword_ptr(second + tag), address)?;
+        code.jne(tier2)?;
+        code.mov(r11, qword_ptr(second + link))?;
+        code.mov(r11, qword_ptr(r11))?;
+        code.test(r11, r11)?;
+        code.jz(tier2)?;
+        code.jmp(r11)?;
+
+        code.set_label(&mut tier2)?;
+        code.mov(r11, address)?;
+
+        if shift != 0 {
+            code.shr(r11, shift)?;
+        }
+
+        code.and(r11d, DISPATCH_SLOTS as i32 - 1)?;
+        code.shl(r11, 4)?;
+        code.add(r11, qword_ptr(run + dispatch))?;
+        code.cmp(qword_ptr(r11 + tag), address)?;
+        code.jne(leave)?;
+        code.mov(r11, qword_ptr(r11 + link))?;
+        code.mov(qword_ptr(second + tag), address)?;
+        code.mov(qword_ptr(second + link), r11)?;
+        code.mov(r11, qword_ptr(r11))?;
+        code.test(r11, r11)?;
+        code.jz(leave)?;
+        code.jmp(r11)?;
+
+        code.set_label(&mut leave)?;
+        code.mov(qword_ptr(run + next), address)?;
+        code.mov(qword_ptr(run + status), link::CONTINUE as i32)?;
+        code.jmp(qword_ptr(run + exit))?;
+
+        self.append(&mut code)
+    }
+
+    fn push_return(&mut self, scratch: usize, address: u64) -> Result<(), AssemblyError> {
+        let Some(environment) = self.environment.as_deref_mut() else {
+            return Err(AssemblyError(
+                "return stack pushes require linked code".into(),
+            ));
+        };
+
+        let ring = environment.ring as u64;
+        let cell = environment.links.entry(address).or_default().entry.as_ptr() as u64;
+        let scratch = GPR64[scratch];
+        let tag = offset_of!(ReturnRing, entries) as i32 + offset_of!(DispatchEntry, tag) as i32;
+        let link = offset_of!(ReturnRing, entries) as i32 + offset_of!(DispatchEntry, link) as i32;
+
+        self.code.mov(scratch, ring)?;
+        self.code.mov(r11, qword_ptr(scratch))?;
+        self.code.add(r11, 1)?;
+        self.code.and(r11d, RETURN_SLOTS as i32 - 1)?;
+        self.code.mov(qword_ptr(scratch), r11)?;
+        self.code.shl(r11, 4)?;
+        self.code.add(r11, scratch)?;
+        self.code.mov(scratch, address)?;
+        self.code.mov(qword_ptr(r11 + tag), scratch)?;
+        self.code.mov(scratch, cell)?;
+        self.code.mov(qword_ptr(r11 + link), scratch)?;
 
         Ok(())
     }
@@ -508,7 +664,7 @@ impl Assembler<'_> {
     }
 }
 
-impl Emitter<Instruction> for Assembler<'_> {
+impl Emitter<Instruction> for Assembler<'_, '_> {
     type Error = AssemblyError;
 
     fn emit_instruction(
@@ -794,6 +950,15 @@ impl Emitter<Instruction> for Assembler<'_> {
             }
             Instruction::Jump { target, pc } => {
                 self.jump(Code::Jmp_rel32_64, target, pc)?;
+            }
+            Instruction::JumpIndirect { bits, .. } => {
+                self.jump_indirect(register(0), bits, false)?;
+            }
+            Instruction::JumpReturn { bits, .. } => {
+                self.jump_indirect(register(0), bits, true)?;
+            }
+            Instruction::PushReturn { address, .. } => {
+                self.push_return(register(0), address)?;
             }
             Instruction::Return => {
                 if self.remaining != 0 {

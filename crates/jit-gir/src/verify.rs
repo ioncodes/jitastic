@@ -49,19 +49,12 @@ pub fn verify(function: &Function, guest: &Guest) -> Result<(), VerifyError> {
     let mut stored = SlotSet::empty();
 
     for (index, instruction) in function.instructions.iter().enumerate() {
-        check_instruction(
-            function,
-            layout,
-            host,
-            instruction,
-            index,
-            last,
-            &mut stored,
-        )
-        .map_err(|message| VerifyError {
-            instruction: index as u32,
-            message,
-        })?;
+        check_instruction(function, guest, instruction, index, last, &mut stored).map_err(
+            |message| VerifyError {
+                instruction: index as u32,
+                message,
+            },
+        )?;
     }
 
     Ok(())
@@ -85,13 +78,14 @@ fn check_limits(function: &Function, layout: &GuestLayout) -> Result<(), String>
 
 fn check_instruction(
     function: &Function,
-    layout: &GuestLayout,
-    host: &HostFunctions,
+    guest: &Guest,
     instruction: &Instruction,
     index: usize,
     last: usize,
     stored: &mut SlotSet,
 ) -> Result<(), String> {
+    let layout = &guest.layout;
+    let host = &guest.host_functions;
     let opcode = instruction.opcode;
 
     let unused_args = &instruction.args[opcode.num_args()..];
@@ -249,10 +243,29 @@ fn check_instruction(
                 stored.clear();
             }
         }
-        Opcode::Exit | Opcode::Jump if index != last => {
+        opcode if opcode.is_terminator() && index != last => {
             bail!("{opcode} is not the last instruction")
         }
-        Opcode::JumpIf | Opcode::Jump => {
+        Opcode::JumpIndirect | Opcode::JumpReturn => {
+            if instruction.imm != 0 {
+                bail!("{opcode} has an unexpected immediate");
+            }
+
+            if instruction.ty != Type::Void {
+                bail!("{opcode} cannot produce a value");
+            }
+
+            if !matches!(ty(0), Type::I32 | Type::I64) {
+                bail!("{opcode} target must be an integer address");
+            }
+
+            if let Some(pc) = guest.program_counter
+                && ty(0) != layout.slot(pc).ty
+            {
+                bail!("{opcode} target type differs from the program counter");
+            }
+        }
+        Opcode::JumpIf | Opcode::Jump | Opcode::PushReturn => {
             if function.jump_target(instruction).is_none() {
                 bail!("jump target index out of range");
             }

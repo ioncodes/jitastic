@@ -29,6 +29,9 @@ pub enum Opcode {
     Exit,
     JumpIf,
     Jump,
+    JumpIndirect,
+    JumpReturn,
+    PushReturn,
 }
 
 impl Opcode {
@@ -56,6 +59,9 @@ impl Opcode {
             Opcode::Exit => "exit",
             Opcode::JumpIf => "jump_if",
             Opcode::Jump => "jump",
+            Opcode::JumpIndirect => "jump_indirect",
+            Opcode::JumpReturn => "jump_return",
+            Opcode::PushReturn => "push_return",
         }
     }
 
@@ -82,6 +88,13 @@ impl Opcode {
         )
     }
 
+    pub const fn is_terminator(self) -> bool {
+        matches!(
+            self,
+            Opcode::Exit | Opcode::Jump | Opcode::JumpIndirect | Opcode::JumpReturn
+        )
+    }
+
     pub const fn is_commutative(self) -> bool {
         matches!(
             self,
@@ -91,8 +104,19 @@ impl Opcode {
 
     pub const fn num_args(self) -> usize {
         match self {
-            Opcode::Iconst | Opcode::GetState | Opcode::Call | Opcode::Exit | Opcode::Jump => 0,
-            Opcode::SetState | Opcode::Bnot | Opcode::Load | Opcode::ExitIf | Opcode::JumpIf => 1,
+            Opcode::Iconst
+            | Opcode::GetState
+            | Opcode::Call
+            | Opcode::Exit
+            | Opcode::Jump
+            | Opcode::PushReturn => 0,
+            Opcode::SetState
+            | Opcode::Bnot
+            | Opcode::Load
+            | Opcode::ExitIf
+            | Opcode::JumpIf
+            | Opcode::JumpIndirect
+            | Opcode::JumpReturn => 1,
             Opcode::Iadd
             | Opcode::Isub
             | Opcode::Band
@@ -328,7 +352,7 @@ impl Function {
     pub fn is_terminated(&self) -> bool {
         self.instructions
             .last()
-            .is_some_and(|instruction| matches!(instruction.opcode, Opcode::Exit | Opcode::Jump))
+            .is_some_and(|instruction| instruction.opcode.is_terminator())
     }
 
     pub fn instruction(&self, value: Value) -> &Instruction {
@@ -377,7 +401,10 @@ impl Function {
     }
 
     pub fn jump_target(&self, instruction: &Instruction) -> Option<u64> {
-        if !matches!(instruction.opcode, Opcode::Jump | Opcode::JumpIf) {
+        if !matches!(
+            instruction.opcode,
+            Opcode::Jump | Opcode::JumpIf | Opcode::PushReturn
+        ) {
             return None;
         }
 
@@ -491,7 +518,9 @@ impl Function {
             | Opcode::Lshr
             | Opcode::Ashr
             | Opcode::Rotr => write!(out, " {a}, {b}"),
-            Opcode::Bnot | Opcode::ExitIf => write!(out, " {a}"),
+            Opcode::Bnot | Opcode::ExitIf | Opcode::JumpIndirect | Opcode::JumpReturn => {
+                write!(out, " {a}")
+            }
             Opcode::Icmp => match Condition::try_from(imm) {
                 Ok(condition) => write!(out, " {condition}, {a}, {b}"),
                 Err(value) => write!(out, " <invalid condition {value}>, {a}, {b}"),
@@ -517,7 +546,7 @@ impl Function {
                 out.write_char(')')
             }
             Opcode::Exit => Ok(()),
-            Opcode::Jump | Opcode::JumpIf => {
+            Opcode::Jump | Opcode::JumpIf | Opcode::PushReturn => {
                 if opcode == Opcode::JumpIf {
                     write!(out, " {a},")?;
                 }
