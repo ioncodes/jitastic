@@ -4,7 +4,10 @@ members = [
     "crates/jit-gir",
     "crates/jit-mir",
     "crates/jit-rt",
+    
     "crates/backends/x64",
+    
     "examples/hello_world",
     "examples/brainfuck",
+    "examples/fibonacci",
 ]

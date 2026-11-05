@@ -12,6 +12,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fibonacci"
+version = "0.1.0"
+dependencies = [
+ "jit-gir",
+ "jit-rt",
+ "x64",
+]
+
+[[package]]
 name = "hello_world"
 version = "0.1.0"
 dependencies = [
