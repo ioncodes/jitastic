@@ -14,7 +14,7 @@ use crate::link::{
     self, DISPATCH_SLOTS, DispatchEntry, LinkEnvironment, LinkedCode, RETURN_SLOTS, Registers,
     Relocation, ReturnRing, RunContext,
 };
-use crate::{BinaryOperation, CallingConvention, Comparison, ContextSlot, Instruction, Source};
+use crate::{BinaryOperation, CallingConvention, Comparison, Instruction, Source};
 
 pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 12] = [
     PhysicalRegister::integer(0),
@@ -94,7 +94,7 @@ struct Assembler<'a, 'e> {
     spill_count: usize,
     remaining: usize,
     linked: bool,
-    edges: Vec<(usize, u64, Option<ContextSlot>)>,
+    edges: Vec<(usize, u64)>,
 }
 
 pub fn assemble(
@@ -297,44 +297,17 @@ fn assemble_inner(
     let linking = matches!(&assembler.environment, Some(environment) if environment.linking);
     let mut edges = Vec::with_capacity(assembler.edges.len());
 
-    for (displacement, target, pc) in assembler.edges {
+    for (displacement, target) in assembler.edges {
         let unresolved = bytes.len();
 
-        if linked {
-            registers.exit_stub(&mut bytes, Some(target))?;
+        registers.exit_stub(&mut bytes, Some(target))?;
 
-            if linking {
-                edges.push(Relocation {
-                    displacement,
-                    target,
-                    unresolved,
-                });
-            }
-        } else {
-            let pc = pc.expect("standalone jumps were checked for a program counter");
-            let context = GPR64[usize::from(registers.context)];
-            let mut code = CodeAssembler::new(64)?;
-
-            match pc.bits {
-                32 => code.mov(dword_ptr(context + pc.offset), target as u32)?,
-                64 => {
-                    if let Ok(immediate) = i32::try_from(target as i64) {
-                        code.mov(qword_ptr(context + pc.offset), immediate)?;
-                    } else {
-                        code.mov(r11, target)?;
-                        code.mov(qword_ptr(context + pc.offset), r11)?;
-                    }
-                }
-                _ => return Err(AssemblyError("unsupported program counter width".into())),
-            }
-
-            bytes.extend(code.assemble(0)?);
-            bytes.push(0xe9);
-
-            let back = bytes.len();
-
-            bytes.extend([0; 4]);
-            fix_relative(&mut bytes, back, epilogue)?;
+        if linking {
+            edges.push(Relocation {
+                displacement,
+                target,
+                unresolved,
+            });
         }
 
         fix_relative(&mut bytes, displacement, unresolved)?;
@@ -544,18 +517,13 @@ impl Assembler<'_, '_> {
         Ok(())
     }
 
-    fn jump(
-        &mut self,
-        code: Code,
-        target: u64,
-        pc: Option<ContextSlot>,
-    ) -> Result<(), AssemblyError> {
-        if !self.linked && pc.is_none() {
-            return Err(AssemblyError("jump requires a program counter slot".into()));
+    fn jump(&mut self, code: Code, target: u64) -> Result<(), AssemblyError> {
+        if !self.linked {
+            return Err(AssemblyError("jumps require linked code".into()));
         }
 
         let displacement = self.branch(code)?;
-        self.edges.push((displacement, target, pc));
+        self.edges.push((displacement, target));
 
         Ok(())
     }
@@ -912,19 +880,14 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 self.compare(&condition, registers)?;
                 self.jump_to_epilogue(jump_code(condition.condition))?;
             }
-            Instruction::JumpIf {
-                condition,
-                target,
-                pc,
-            } => {
+            Instruction::JumpIf { condition, target } => {
                 self.compare(&condition, registers)?;
-                self.jump(jump_code(condition.condition), target, pc)?;
+                self.jump(jump_code(condition.condition), target)?;
             }
             Instruction::JumpIfMemory {
                 size,
                 condition,
                 target,
-                pc,
                 ..
             } => {
                 let address = GPR64[register(0)];
@@ -941,10 +904,10 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     _ => return Err(AssemblyError("invalid memory comparison size".into())),
                 }
 
-                self.jump(jump_code(condition), target, pc)?;
+                self.jump(jump_code(condition), target)?;
             }
-            Instruction::Jump { target, pc } => {
-                self.jump(Code::Jmp_rel32_64, target, pc)?;
+            Instruction::Jump { target } => {
+                self.jump(Code::Jmp_rel32_64, target)?;
             }
             Instruction::JumpIndirect { bits, .. } => {
                 self.jump_indirect(register(0), bits, false)?;

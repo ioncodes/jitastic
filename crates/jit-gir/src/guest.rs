@@ -1,9 +1,8 @@
-use crate::{GuestLayout, GuestMemory, HostFunctions, Slot};
+use crate::{GuestLayout, GuestMemory, HostFunctions};
 
 #[derive(Clone, Debug)]
 pub struct Guest {
     pub layout: GuestLayout,
     pub host_functions: HostFunctions,
     pub memory: Option<GuestMemory>,
-    pub program_counter: Option<Slot>,
 }

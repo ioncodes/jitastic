@@ -256,13 +256,7 @@ fn check_instruction(
             }
 
             if !matches!(ty(0), Type::I32 | Type::I64) {
-                bail!("{opcode} target must be an integer address");
-            }
-
-            if let Some(pc) = guest.program_counter
-                && ty(0) != layout.slot(pc).ty
-            {
-                bail!("{opcode} target type differs from the program counter");
+                bail!("{opcode} target must be an integer location key");
             }
         }
         Opcode::JumpIf | Opcode::Jump | Opcode::PushReturn => {

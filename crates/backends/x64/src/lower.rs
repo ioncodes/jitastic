@@ -1,8 +1,7 @@
 use std::fmt;
 
 use jit_gir::{
-    Condition, Effects, Endian, Function, Guest, InstructionId, Opcode, Optimizations, Slot, Type,
-    Value,
+    Condition, Effects, Endian, Function, Guest, InstructionId, Opcode, Optimizations, Type, Value,
 };
 use jit_mir::{MachineFunction, RegisterClass, VirtualRegister};
 use jit_rt::MemoryAccess;
@@ -39,7 +38,6 @@ pub struct Lowerer {
     values: Vec<Option<VirtualRegister>>,
     live: Vec<bool>,
     last_use: Vec<usize>,
-    pc: Option<ContextSlot>,
     current: usize,
 }
 
@@ -71,7 +69,6 @@ impl Lowerer {
             values: Vec::new(),
             live: Vec::new(),
             last_use: Vec::new(),
-            pc: None,
             current: 0,
         }
     }
@@ -86,11 +83,6 @@ impl Lowerer {
         guest: &Guest,
     ) -> Result<&mut MachineFunction<Instruction>, LowerError> {
         self.current = 0;
-
-        self.pc = match guest.program_counter {
-            Some(slot) => Some(self.program_counter(guest, slot)?),
-            None => None,
-        };
 
         self.slot_pins.clear();
 
@@ -163,24 +155,6 @@ impl Lowerer {
             .inspect_err(|_| self.function.clear())?;
 
         Ok(&mut self.function)
-    }
-
-    fn program_counter(&self, guest: &Guest, slot: Slot) -> Result<ContextSlot, LowerError> {
-        let Some(slot) = guest.layout.slots.get(slot.index()) else {
-            return Err(self.error("program counter slot out of range"));
-        };
-
-        if !matches!(slot.ty, Type::I32 | Type::I64) {
-            return Err(self.error("program counter must be I32 or I64"));
-        }
-
-        let offset = i32::try_from(slot.offset)
-            .map_err(|_| self.error("program counter offset exceeds signed displacement"))?;
-
-        Ok(ContextSlot {
-            offset,
-            bits: slot.ty.bits(),
-        })
     }
 
     fn error(&self, message: impl Into<String>) -> LowerError {
@@ -758,17 +732,13 @@ impl Lowerer {
                         Some(Instruction::JumpIf {
                             condition: self.condition(function, a)?,
                             target,
-                            pc: self.pc,
                         })
                     } else {
                         if index + 1 != function.instructions.len() {
                             return Err(self.error("jump must be the last instruction"));
                         }
 
-                        Some(Instruction::Jump {
-                            target,
-                            pc: self.pc,
-                        })
+                        Some(Instruction::Jump { target })
                     }
                 }
                 Opcode::JumpIndirect | Opcode::JumpReturn => {

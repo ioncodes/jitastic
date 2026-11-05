@@ -32,7 +32,6 @@ fn main() {
         layout: layout.build(),
         host_functions,
         memory: None,
-        program_counter: None,
     };
 
     let start = Instant::now();

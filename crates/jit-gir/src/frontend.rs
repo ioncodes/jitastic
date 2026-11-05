@@ -1,3 +1,6 @@
+use std::fmt::Debug;
+use std::hash::Hash;
+
 use crate::{FunctionBuilder, Guest};
 
 pub trait GuestMem {
@@ -37,21 +40,45 @@ impl GuestMem for MemoryRegion<'_> {
     }
 }
 
+pub trait Location: Copy + Eq + Hash + Debug {
+    fn key(self) -> u64;
+
+    fn from_key(key: u64) -> Self;
+}
+
+impl Location for u64 {
+    fn key(self) -> u64 {
+        self
+    }
+
+    fn from_key(key: u64) -> Self {
+        key
+    }
+}
+
 pub trait Frontend {
     type State;
+    type Location: Location;
     type Decoded;
 
     fn guest(&self) -> &Guest;
 
-    fn decode(&self, memory: &dyn GuestMem, address: u64) -> Option<Self::Decoded>;
+    fn decode(&self, memory: &dyn GuestMem, at: Self::Location) -> Option<Self::Decoded>;
 
-    fn size(&self, instruction: &Self::Decoded) -> u32;
+    fn next(&self, at: Self::Location, instruction: &Self::Decoded) -> Option<Self::Location>;
 
     fn ends_block(&self, instruction: &Self::Decoded) -> bool;
 
-    fn begin_block(&self, _builder: &mut FunctionBuilder, _entry_address: u64) {}
+    fn begin_block(&self, _builder: &mut FunctionBuilder, _at: Self::Location) {}
 
-    fn translate(&self, builder: &mut FunctionBuilder, instruction: &Self::Decoded, address: u64);
+    fn translate(
+        &self,
+        builder: &mut FunctionBuilder,
+        instruction: &Self::Decoded,
+        at: Self::Location,
+    );
 
-    fn finish_block(&self, builder: &mut FunctionBuilder, next_address: u64);
+    fn finish_block(&self, builder: &mut FunctionBuilder, next: Self::Location);
+
+    fn write_location(&self, state: &mut Self::State, at: Self::Location);
 }

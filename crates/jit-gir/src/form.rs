@@ -1,10 +1,10 @@
 use crate::{Frontend, Function, FunctionBuilder, GuestMem, Optimizations};
 
 #[derive(Debug)]
-pub struct Block<'a> {
+pub struct Block<'a, L> {
     pub function: &'a Function,
     pub instruction_count: usize,
-    pub next_address: u64,
+    pub next: L,
 }
 
 pub struct BlockBuilder<'a, F: Frontend> {
@@ -24,38 +24,34 @@ impl<'a, F: Frontend> BlockBuilder<'a, F> {
         }
     }
 
-    pub fn build(&mut self, memory: &dyn GuestMem, entry_address: u64) -> Option<Block<'_>> {
+    pub fn frontend(&self) -> &'a F {
+        self.frontend
+    }
+
+    pub fn build(
+        &mut self,
+        memory: &dyn GuestMem,
+        entry: F::Location,
+    ) -> Option<Block<'_, F::Location>> {
         self.builder.reset();
+        self.frontend.begin_block(&mut self.builder, entry);
 
-        if self.builder.optimizations().known_pc {
-            self.builder.assume_program_counter(entry_address);
-        }
-
-        self.frontend.begin_block(&mut self.builder, entry_address);
-
-        let mut address = entry_address;
+        let mut at = entry;
         let mut instruction_count = 0;
 
         while instruction_count < self.max_instructions {
-            let Some(instruction) = self.frontend.decode(memory, address) else {
+            let Some(instruction) = self.frontend.decode(memory, at) else {
                 break;
             };
 
-            let size = self.frontend.size(&instruction);
-            assert!(size > 0, "frontend returned a zero instruction size");
-
-            let Some(last_address) = address.checked_add(u64::from(size) - 1) else {
-                break;
-            };
-
+            let next = self.frontend.next(at, &instruction);
             let ends_block = self.frontend.ends_block(&instruction);
 
-            if last_address == u64::MAX && !ends_block {
+            if next.is_none() && !ends_block {
                 break;
             }
 
-            self.frontend
-                .translate(&mut self.builder, &instruction, address);
+            self.frontend.translate(&mut self.builder, &instruction, at);
 
             assert_eq!(
                 self.builder.is_terminated(),
@@ -64,7 +60,10 @@ impl<'a, F: Frontend> BlockBuilder<'a, F> {
             );
 
             instruction_count += 1;
-            address = last_address.wrapping_add(1);
+
+            if let Some(next) = next {
+                at = next;
+            }
 
             if ends_block {
                 break;
@@ -76,7 +75,7 @@ impl<'a, F: Frontend> BlockBuilder<'a, F> {
         }
 
         if !self.builder.is_terminated() {
-            self.frontend.finish_block(&mut self.builder, address);
+            self.frontend.finish_block(&mut self.builder, at);
         }
 
         assert!(
@@ -91,7 +90,7 @@ impl<'a, F: Frontend> BlockBuilder<'a, F> {
         Some(Block {
             function: self.builder.function(),
             instruction_count,
-            next_address: address,
+            next: at,
         })
     }
 }

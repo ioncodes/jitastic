@@ -1,6 +1,6 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Optimizations {
-    pub known_pc: bool,
+    pub known_location: bool,
     pub reassociate: bool,
     pub fold_mask: bool,
     pub dead_code: bool,
@@ -10,7 +10,7 @@ pub struct Optimizations {
 
 impl Optimizations {
     pub const NONE: Self = Self {
-        known_pc: false,
+        known_location: false,
         reassociate: false,
         fold_mask: false,
         dead_code: false,
@@ -19,7 +19,7 @@ impl Optimizations {
     };
 
     pub const INLINE: Self = Self {
-        known_pc: true,
+        known_location: true,
         reassociate: true,
         fold_mask: true,
         dead_code: true,

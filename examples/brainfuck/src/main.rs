@@ -56,22 +56,22 @@ fn main() {
     #[cfg(feature = "dump")]
     {
         let guest = jit_gir::Frontend::guest(&frontend);
-        let mut addresses: Vec<u64> = jit.addresses().collect();
-        addresses.sort_unstable();
+        let mut locations: Vec<u64> = jit.locations().collect();
+        locations.sort_unstable();
 
         eprintln!("{}", guest.layout);
         eprintln!("{}", guest.host_functions);
 
-        for address in addresses {
+        for location in locations {
             let listing = jit
-                .listing(&memory, address)
+                .listing(&memory, location)
                 .unwrap_or_else(|error| panic!("{error}"));
 
             eprintln!("{}", listing.gir);
             eprintln!("{}", listing.mir);
             eprintln!(
-                "x64 func brainfuck_{address} {{\n{}}}\n",
-                x64::disassemble_at(&listing.code, jit.code(address).unwrap().as_ptr() as u64)
+                "x64 func brainfuck_{location} {{\n{}}}\n",
+                x64::disassemble_at(&listing.code, jit.code(location).unwrap().as_ptr() as u64)
             );
         }
     }

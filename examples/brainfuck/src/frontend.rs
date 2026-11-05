@@ -99,7 +99,6 @@ impl BrainfuckFrontend {
                 endian: Endian::Little,
                 address_bits: TAPE_SIZE.trailing_zeros() as u8,
             }),
-            program_counter: Some(pc),
         };
 
         Ok(Self {
@@ -121,8 +120,8 @@ impl BrainfuckFrontend {
         self.pointer
     }
 
-    fn exit_at(&self, builder: &mut FunctionBuilder, address: u64) {
-        let pc = builder.iconst(Type::I64, address);
+    fn exit_at(&self, builder: &mut FunctionBuilder, at: u64) {
+        let pc = builder.iconst(Type::I64, at);
         builder.set_state(self.pc, pc);
         builder.exit();
     }
@@ -130,16 +129,17 @@ impl BrainfuckFrontend {
 
 impl Frontend for BrainfuckFrontend {
     type State = Context;
+    type Location = u64;
     type Decoded = Command;
 
     fn guest(&self) -> &Guest {
         &self.guest
     }
 
-    fn decode(&self, memory: &dyn GuestMem, address: u64) -> Option<Command> {
+    fn decode(&self, memory: &dyn GuestMem, at: u64) -> Option<Command> {
         let mut byte = [0];
 
-        if !memory.read(address, &mut byte) {
+        if !memory.read(at, &mut byte) {
             return None;
         }
 
@@ -152,11 +152,11 @@ impl Frontend for BrainfuckFrontend {
             b',' => Command::Input,
             b'[' => Command::Loop {
                 condition: Condition::Eq,
-                target: *self.targets.get(&address)?,
+                target: *self.targets.get(&at)?,
             },
             b']' => Command::Loop {
                 condition: Condition::Ne,
-                target: *self.targets.get(&address)?,
+                target: *self.targets.get(&at)?,
             },
             _ => return None,
         };
@@ -164,19 +164,20 @@ impl Frontend for BrainfuckFrontend {
         Some(command)
     }
 
-    fn size(&self, _: &Command) -> u32 {
-        1
+    fn next(&self, at: u64, _: &Command) -> Option<u64> {
+        at.checked_add(1)
     }
 
     fn ends_block(&self, instruction: &Command) -> bool {
         matches!(instruction, Command::Loop { .. })
     }
 
-    fn begin_block(&self, builder: &mut FunctionBuilder, entry_address: u64) {
-        builder.set_name(format!("brainfuck_{entry_address}"));
+    fn begin_block(&self, builder: &mut FunctionBuilder, at: u64) {
+        builder.set_name(format!("brainfuck_{at}"));
+        builder.assume(self.pc, at);
     }
 
-    fn translate(&self, builder: &mut FunctionBuilder, instruction: &Command, address: u64) {
+    fn translate(&self, builder: &mut FunctionBuilder, instruction: &Command, at: u64) {
         let pointer = builder.get_state(self.pointer);
 
         match *instruction {
@@ -194,13 +195,13 @@ impl Frontend for BrainfuckFrontend {
                 builder.store(1, pointer, next);
             }
             Command::Output => {
-                let pc = builder.iconst(Type::I64, address);
+                let pc = builder.iconst(Type::I64, at);
                 builder.set_state(self.pc, pc);
                 let cell = builder.load(Type::I32, 1, pointer);
                 builder.call(self.write_byte, &[cell]);
             }
             Command::Input => {
-                let pc = builder.iconst(Type::I64, address);
+                let pc = builder.iconst(Type::I64, at);
                 builder.set_state(self.pc, pc);
                 let cell = builder
                     .call(self.read_byte, &[])
@@ -212,18 +213,13 @@ impl Frontend for BrainfuckFrontend {
                 let zero = builder.iconst(Type::I32, 0);
                 let taken = builder.icmp(condition, cell, zero);
                 builder.comment(taken, "Whether the loop branch is taken");
-                let fallthrough = address + 1;
+                let fallthrough = at + 1;
 
                 if target >= self.end {
                     let pc = builder.iconst(Type::I64, target);
                     builder.set_state(self.pc, pc);
                     builder.exit_if(taken);
-
-                    if fallthrough >= self.end {
-                        self.exit_at(builder, fallthrough);
-                    } else {
-                        builder.jump(fallthrough);
-                    }
+                    self.finish_block(builder, fallthrough);
                 } else if fallthrough >= self.end {
                     builder.jump_if(taken, target);
                     self.exit_at(builder, fallthrough);
@@ -234,11 +230,15 @@ impl Frontend for BrainfuckFrontend {
         }
     }
 
-    fn finish_block(&self, builder: &mut FunctionBuilder, next_address: u64) {
-        if next_address >= self.end {
-            self.exit_at(builder, next_address);
+    fn finish_block(&self, builder: &mut FunctionBuilder, next: u64) {
+        if next >= self.end {
+            self.exit_at(builder, next);
         } else {
-            builder.jump(next_address);
+            builder.jump(next);
         }
+    }
+
+    fn write_location(&self, state: &mut Context, at: u64) {
+        state.pc = at;
     }
 }

@@ -1,6 +1,7 @@
 use crate::{
     Call, Condition, Effects, Function, Guest, GuestLayout, GuestMemory, HostFunctionId,
-    HostFunctions, InstructionId, Opcode, Optimizations, Simplified, Slot, SlotSet, Type, Value,
+    HostFunctions, InstructionId, Location, Opcode, Optimizations, Simplified, Slot, SlotSet, Type,
+    Value,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -16,14 +17,13 @@ pub struct FunctionBuilder<'a> {
     layout: &'a GuestLayout,
     host: &'a HostFunctions,
     memory: Option<GuestMemory>,
-    program_counter: Option<Slot>,
     optimizations: Optimizations,
     function: Function,
     cache: Vec<Option<Value>>,
     dirty: SlotSet,
     masks: Vec<(Value, Value)>,
     cached: Option<CachedAccess>,
-    pc_known: bool,
+    assumed: SlotSet,
 }
 
 impl<'a> FunctionBuilder<'a> {
@@ -39,14 +39,13 @@ impl<'a> FunctionBuilder<'a> {
             layout,
             host: &guest.host_functions,
             memory: guest.memory,
-            program_counter: guest.program_counter,
             optimizations,
             function: Function::default(),
             cache: vec![None; layout.slots.len()],
             dirty: SlotSet::empty(),
             masks: Vec::new(),
             cached: None,
-            pc_known: false,
+            assumed: SlotSet::empty(),
         }
     }
 
@@ -56,7 +55,7 @@ impl<'a> FunctionBuilder<'a> {
         self.dirty.clear();
         self.masks.clear();
         self.cached = None;
-        self.pc_known = false;
+        self.assumed.clear();
     }
 
     pub fn function(&self) -> &Function {
@@ -96,17 +95,16 @@ impl<'a> FunctionBuilder<'a> {
             .insert(instruction, comment.into());
     }
 
-    pub fn assume_program_counter(&mut self, address: u64) {
-        let Some(pc) = self.program_counter else {
+    pub fn assume(&mut self, slot: Slot, value: u64) {
+        if !self.optimizations.known_location {
             return;
-        };
+        }
 
-        let ty = self.layout.slot(pc).ty;
-        let value = self.iconst(ty, address);
+        let ty = self.layout.slot(slot).ty;
+        let constant = self.iconst(ty, value);
 
-        self.cache[pc.index()] = Some(value);
-        self.dirty.insert(pc);
-        self.pc_known = true;
+        self.set_state(slot, constant);
+        self.assumed.insert(slot);
     }
 
     pub fn iconst(&mut self, ty: Type, value: u64) -> Value {
@@ -140,10 +138,7 @@ impl<'a> FunctionBuilder<'a> {
             "slot type mismatch"
         );
 
-        if Some(slot) == self.program_counter {
-            self.pc_known = false;
-        }
-
+        self.assumed.remove(slot);
         self.cache[slot.index()] = Some(value);
         self.dirty.insert(slot);
     }
@@ -173,18 +168,16 @@ impl<'a> FunctionBuilder<'a> {
     fn write_back(&mut self, jumping: bool) {
         self.flush_memory();
 
-        let kept = match self.program_counter {
-            Some(pc) if jumping && self.pc_known => Some(pc),
-            _ => None,
+        let kept = if jumping {
+            self.assumed
+        } else {
+            SlotSet::empty()
         };
 
-        for slot in std::mem::take(&mut self.dirty).iter() {
-            if Some(slot) == kept {
-                self.dirty.insert(slot);
+        let written = self.dirty.difference(kept);
+        self.dirty = self.dirty.difference(written);
 
-                continue;
-            }
-
+        for slot in written.iter() {
             let value = self.cache[slot.index()].expect("dirty slot has a cached value");
 
             self.function.push(
@@ -532,15 +525,15 @@ impl<'a> FunctionBuilder<'a> {
             .push(Opcode::Exit, Type::Void, [Value::NONE; 2], 0);
     }
 
-    pub fn jump(&mut self, target: u64) {
+    pub fn jump(&mut self, target: impl Location) {
         self.write_back(true);
 
-        let index = self.function.push_target(target);
+        let index = self.function.push_target(target.key());
         self.function
             .push(Opcode::Jump, Type::Void, [Value::NONE; 2], index);
     }
 
-    pub fn jump_if(&mut self, condition: Value, target: u64) {
+    pub fn jump_if(&mut self, condition: Value, target: impl Location) {
         assert_eq!(
             self.function.value_type(condition),
             Type::Bool,
@@ -553,12 +546,12 @@ impl<'a> FunctionBuilder<'a> {
 
         self.write_back(true);
 
-        let index = self.function.push_target(target);
+        let index = self.function.push_target(target.key());
         self.function
             .push(Opcode::JumpIf, Type::Void, [condition, Value::NONE], index);
     }
 
-    pub fn branch(&mut self, condition: Value, taken: u64, fallthrough: u64) {
+    pub fn branch(&mut self, condition: Value, taken: impl Location, fallthrough: impl Location) {
         self.jump_if(condition, taken);
         self.jump(fallthrough);
     }
@@ -570,14 +563,6 @@ impl<'a> FunctionBuilder<'a> {
             matches!(ty, Type::I32 | Type::I64),
             "expected an integer jump target"
         );
-
-        if let Some(pc) = self.program_counter {
-            assert_eq!(
-                ty,
-                self.layout.slot(pc).ty,
-                "jump target type differs from the program counter"
-            );
-        }
 
         self.write_back(true);
         self.function
@@ -592,8 +577,8 @@ impl<'a> FunctionBuilder<'a> {
         self.jump_dynamic(Opcode::JumpReturn, target);
     }
 
-    pub fn push_return(&mut self, address: u64) {
-        let index = self.function.push_target(address);
+    pub fn push_return(&mut self, target: impl Location) {
+        let index = self.function.push_target(target.key());
         self.function
             .push(Opcode::PushReturn, Type::Void, [Value::NONE; 2], index);
     }

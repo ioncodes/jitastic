@@ -7,8 +7,8 @@ use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
 use jit_gir::{
-    BlockBuilder, Frontend, Function, Guest, GuestMem, Opcode, Optimizations, SlotLayout, SlotSet,
-    Type,
+    BlockBuilder, Frontend, Function, Guest, GuestMem, Location, Opcode, Optimizations, SlotLayout,
+    SlotSet, Type,
 };
 use jit_mir::{Allocation, AllocationError, LocalAllocator, MachineFunction};
 use jit_rt::{CodeArena, DataMemory, MemoryAccess};
@@ -55,7 +55,6 @@ pub enum JitError {
     CacheUnavailable,
     Layout(&'static str),
     AddressSpace,
-    ProgramCounter,
     Pin(&'static str),
     Memory(u64),
     Translate(u64),
@@ -77,15 +76,12 @@ impl fmt::Display for JitError {
             }
             Self::Layout(slot) => write!(f, "guest slot {slot} lies outside the state type"),
             Self::AddressSpace => f.write_str("guest address space is too large for direct access"),
-            Self::ProgramCounter => {
-                f.write_str("program counter must name a non-overlapping I32 or I64 guest slot")
-            }
             Self::Pin(reason) => write!(f, "cannot pin guest slot to a register: {reason}"),
-            Self::Memory(address) => write!(
+            Self::Memory(key) => write!(
                 f,
-                "guest memory is too small for the compiled blocks at 0x{address:x}"
+                "guest memory is too small for the compiled blocks at location 0x{key:x}"
             ),
-            Self::Translate(address) => write!(f, "cannot translate guest code at 0x{address:x}"),
+            Self::Translate(key) => write!(f, "cannot translate guest code at location 0x{key:x}"),
             Self::Lower(error) => error.fmt(f),
             Self::Allocate(error) => error.fmt(f),
             Self::Assemble(error) => error.fmt(f),
@@ -249,7 +245,6 @@ pub struct Compiler<'g, S> {
     pipeline: Pipeline,
     registers: Registers,
     arena: Rc<CodeArena>,
-    pc: Option<ContextSlot>,
     _state: PhantomData<fn(&mut S)>,
 }
 
@@ -264,22 +259,6 @@ impl<'g, S> Compiler<'g, S> {
                 return Err(JitError::Layout(slot.name));
             }
         }
-
-        let pc = match guest.program_counter {
-            Some(id) => {
-                let slot = slots.get(id.index()).ok_or(JitError::ProgramCounter)?;
-
-                if overlaps(slots, id.index()) || !matches!(slot.ty, Type::I32 | Type::I64) {
-                    return Err(JitError::ProgramCounter);
-                }
-
-                Some(ContextSlot {
-                    bits: slot.ty.bits(),
-                    offset: i32::try_from(slot.offset).map_err(|_| JitError::ProgramCounter)?,
-                })
-            }
-            None => None,
-        };
 
         if config.access == MemoryAccess::Direct
             && let Some(memory) = guest.memory
@@ -307,10 +286,6 @@ impl<'g, S> Compiler<'g, S> {
                 return Err(JitError::Pin("pinned slot overlaps another slot"));
             }
 
-            if guest.program_counter == Some(id) {
-                return Err(JitError::Pin("program counter cannot be pinned"));
-            }
-
             let offset = i32::try_from(slot.offset)
                 .map_err(|_| JitError::Pin("pinned slot offset exceeds signed displacement"))?;
             let slot = ContextSlot {
@@ -336,7 +311,6 @@ impl<'g, S> Compiler<'g, S> {
             },
             registers: Registers::standalone(fields),
             arena: Rc::new(CodeArena::new(config.arena_capacity)?),
-            pc,
             _state: PhantomData,
         })
     }
@@ -382,7 +356,7 @@ impl<'g, S> Compiler<'g, S> {
     fn compile_linked(
         &mut self,
         function: &Function,
-        address: u64,
+        key: u64,
         registers: &Registers,
         environment: &mut LinkEnvironment<'_>,
     ) -> Result<LinkedBlock, JitError> {
@@ -415,7 +389,7 @@ impl<'g, S> Compiler<'g, S> {
             target.incoming.push(patch);
         }
 
-        let target = links.entry(address).or_default();
+        let target = links.entry(key).or_default();
 
         for &patch in &target.incoming {
             patch.apply(&self.arena, entry).map_err(JitError::Patch)?;
@@ -493,16 +467,16 @@ impl<'a, F: Frontend> Jit<'a, F> {
         })
     }
 
-    fn dispatch_entry(&self, address: u64) -> &DispatchEntry {
+    fn dispatch_entry(&self, key: u64) -> &DispatchEntry {
         let table = unsafe { self.dispatch.as_ref() };
 
-        &table[(address >> self.compiler.config.dispatch_shift) as usize % DISPATCH_SLOTS]
+        &table[(key >> self.compiler.config.dispatch_shift) as usize % DISPATCH_SLOTS]
     }
 
     pub fn run(
         &mut self,
         code: &dyn GuestMem,
-        address: u64,
+        at: F::Location,
         state: &mut F::State,
         memory: DataMemory<'_>,
     ) -> Result<(), JitError> {
@@ -518,28 +492,28 @@ impl<'a, F: Frontend> Jit<'a, F> {
             _ => (ptr::null_mut(), 0),
         };
 
-        let mut next = address;
+        let frontend = self.builder.frontend();
+        let mut key = at.key();
 
         loop {
-            let address = next;
-            let dispatch = self.dispatch_entry(address);
+            let dispatch = self.dispatch_entry(key);
 
             let mut entry = ptr::null();
 
-            if dispatch.tag.get() == address {
+            if dispatch.tag.get() == key {
                 entry = unsafe { (*dispatch.link.get()).entry.get() };
             }
 
             if entry.is_null() {
-                entry = self.miss(code, address)?.entry;
+                entry = self.miss(code, key)?.entry;
             }
 
             if self.required_memory > memory_limit {
-                return Err(JitError::Memory(address));
+                return Err(JitError::Memory(key));
             }
 
             let mut context = RunContext {
-                next: address,
+                next: key,
                 status: link::CONTINUE,
                 exit: self.exit,
                 dispatch: self.dispatch.as_ptr().cast(),
@@ -547,36 +521,26 @@ impl<'a, F: Frontend> Jit<'a, F> {
 
             unsafe { (self.enter)(ptr::from_mut(state).cast(), memory, &mut context, entry) };
 
-            next = context.next;
+            key = context.next;
 
             if context.status == link::EXIT {
                 return Ok(());
             }
 
-            if let Some(pc) = self.compiler.pc {
-                unsafe {
-                    let target = ptr::from_mut(state).cast::<u8>().add(pc.offset as usize);
-
-                    if pc.bits == 32 {
-                        target.cast::<u32>().write_unaligned(next as u32);
-                    } else {
-                        target.cast::<u64>().write_unaligned(next);
-                    }
-                }
-            }
+            frontend.write_location(state, F::Location::from_key(key));
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn miss(&mut self, code: &dyn GuestMem, address: u64) -> Result<LinkedBlock, JitError> {
-        let compiled = match self.lookup.entry(address) {
+    fn miss(&mut self, code: &dyn GuestMem, key: u64) -> Result<LinkedBlock, JitError> {
+        let compiled = match self.lookup.entry(key) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
                 let block = self
                     .builder
-                    .build(code, address)
-                    .ok_or(JitError::Translate(address))?;
+                    .build(code, F::Location::from_key(key))
+                    .ok_or(JitError::Translate(key))?;
 
                 let mut environment = LinkEnvironment {
                     linking: self.compiler.config.linking,
@@ -589,7 +553,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
 
                 let compiled = self
                     .compiler
-                    .compile_linked(block.function, address, &self.registers, &mut environment)
+                    .compile_linked(block.function, key, &self.registers, &mut environment)
                     .inspect_err(|error| {
                         if matches!(error, JitError::Patch(_)) {
                             self.poisoned = true;
@@ -602,9 +566,9 @@ impl<'a, F: Frontend> Jit<'a, F> {
             }
         };
 
-        let link = self.links.entry(address).or_default().entry.as_ptr();
-        let dispatch = self.dispatch_entry(address);
-        dispatch.tag.set(address);
+        let link = self.links.entry(key).or_default().entry.as_ptr();
+        let dispatch = self.dispatch_entry(key);
+        dispatch.tag.set(key);
         dispatch.link.set(link);
 
         Ok(compiled)
@@ -614,34 +578,34 @@ impl<'a, F: Frontend> Jit<'a, F> {
         self.lookup.len()
     }
 
-    pub fn precompile(&mut self, code: &dyn GuestMem, address: u64) -> Result<(), JitError> {
+    pub fn precompile(&mut self, code: &dyn GuestMem, at: F::Location) -> Result<(), JitError> {
         if self.poisoned {
             return Err(JitError::CacheUnavailable);
         }
 
-        self.miss(code, address)?;
+        self.miss(code, at.key())?;
 
         Ok(())
     }
 
-    pub fn code(&self, address: u64) -> Option<&[u8]> {
-        let block = self.lookup.get(&address)?;
+    pub fn code(&self, at: F::Location) -> Option<&[u8]> {
+        let block = self.lookup.get(&at.key())?;
 
         Some(unsafe { std::slice::from_raw_parts(block.entry, block.length) })
     }
 
-    pub fn addresses(&self) -> impl Iterator<Item = u64> + '_ {
-        self.lookup.keys().copied()
+    pub fn locations(&self) -> impl Iterator<Item = F::Location> + '_ {
+        self.lookup.keys().map(|&key| F::Location::from_key(key))
     }
 
-    pub fn listing(&mut self, code: &dyn GuestMem, address: u64) -> Result<Listing, JitError> {
-        self.precompile(code, address)?;
+    pub fn listing(&mut self, code: &dyn GuestMem, at: F::Location) -> Result<Listing, JitError> {
+        self.precompile(code, at)?;
 
         let guest = self.compiler.guest;
         let block = self
             .builder
-            .build(code, address)
-            .ok_or(JitError::Translate(address))?;
+            .build(code, at)
+            .ok_or(JitError::Translate(at.key()))?;
         let gir = block.function.display(&guest.host_functions).to_string();
 
         let machine = self
@@ -652,17 +616,19 @@ impl<'a, F: Frontend> Jit<'a, F> {
         crate::passes::optimize(machine, self.compiler.config.optimizations);
         let mir = machine.to_string();
 
-        let code = self.code(address).unwrap_or_default().to_vec();
+        let code = self.code(at).unwrap_or_default().to_vec();
 
         Ok(Listing { gir, mir, code })
     }
 
-    pub fn invalidate(&mut self, address: u64) -> Result<(), JitError> {
+    pub fn invalidate(&mut self, at: F::Location) -> Result<(), JitError> {
         if self.poisoned {
             return Err(JitError::CacheUnavailable);
         }
 
-        if let Some(link) = self.links.get_mut(&address) {
+        let key = at.key();
+
+        if let Some(link) = self.links.get_mut(&key) {
             for &patch in &link.incoming {
                 patch
                     .apply(&self.compiler.arena, patch.unresolved)
@@ -675,11 +641,11 @@ impl<'a, F: Frontend> Jit<'a, F> {
             link.cell().entry.set(ptr::null());
         }
 
-        self.lookup.remove(&address);
+        self.lookup.remove(&key);
 
-        let dispatch = self.dispatch_entry(address);
+        let dispatch = self.dispatch_entry(key);
 
-        if dispatch.tag.get() == address {
+        if dispatch.tag.get() == key {
             dispatch.reset(self.empty.as_ptr());
         }
 

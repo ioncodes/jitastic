@@ -19,12 +19,7 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
     let mut removed = Vec::new();
 
     for index in 0..function.instructions.len() {
-        let Instruction::JumpIf {
-            condition,
-            target,
-            pc,
-        } = function.instructions[index]
-        else {
+        let Instruction::JumpIf { condition, target } = function.instructions[index] else {
             continue;
         };
 
@@ -66,7 +61,6 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
             size,
             condition: condition.condition,
             target,
-            pc,
         };
 
         removed.push(earlier);

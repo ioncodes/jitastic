@@ -226,18 +226,15 @@ pub enum Instruction {
     JumpIf {
         condition: Comparison,
         target: u64,
-        pc: Option<ContextSlot>,
     },
     JumpIfMemory {
         address: VirtualRegister,
         size: u32,
         condition: Condition,
         target: u64,
-        pc: Option<ContextSlot>,
     },
     Jump {
         target: u64,
-        pc: Option<ContextSlot>,
     },
     JumpIndirect {
         target: VirtualRegister,
