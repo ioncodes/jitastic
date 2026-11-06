@@ -535,6 +535,23 @@ impl Lowerer {
                         right,
                     })
                 }
+                Opcode::Bnot => {
+                    if instruction.ty == Type::Bool
+                        || self.value_type(function, a)? != instruction.ty
+                    {
+                        return Err(self.error("bnot lowering requires an integer operand"));
+                    }
+
+                    let bits = self.bits(instruction.ty)?;
+
+                    Some(Instruction::Binary {
+                        operation: BinaryOperation::Xor,
+                        bits,
+                        destination: result.expect("typed instructions have a result"),
+                        left: self.register(function, a)?,
+                        right: Source::Immediate(-1),
+                    })
+                }
                 Opcode::Icmp => {
                     let left_type = self.value_type(function, a)?;
                     let right_type = self.value_type(function, b)?;
