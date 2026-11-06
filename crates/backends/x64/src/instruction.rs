@@ -54,8 +54,11 @@ pub enum BinaryOperation {
     And,
     Or,
     Xor,
+    Multiply,
     ShiftLeft,
     ShiftRightLogical,
+    ShiftRightArithmetic,
+    RotateRight,
 }
 
 impl BinaryOperation {
@@ -66,9 +69,22 @@ impl BinaryOperation {
             Self::And => "and",
             Self::Or => "or",
             Self::Xor => "xor",
+            Self::Multiply => "imul",
             Self::ShiftLeft => "shl",
             Self::ShiftRightLogical => "lshr",
+            Self::ShiftRightArithmetic => "ashr",
+            Self::RotateRight => "rotr",
         }
+    }
+
+    pub fn is_shift(self) -> bool {
+        matches!(
+            self,
+            Self::ShiftLeft
+                | Self::ShiftRightLogical
+                | Self::ShiftRightArithmetic
+                | Self::RotateRight
+        )
     }
 }
 
@@ -215,6 +231,21 @@ pub enum Instruction {
         source: VirtualRegister,
         size: u32,
     },
+    ZeroExtend {
+        destination: VirtualRegister,
+        source: VirtualRegister,
+        bits: u32,
+    },
+    SignExtend {
+        destination: VirtualRegister,
+        source: VirtualRegister,
+        bits: u32,
+    },
+    CountLeadingZeros {
+        destination: VirtualRegister,
+        source: VirtualRegister,
+        bits: u32,
+    },
     Call {
         name: &'static str,
         address: usize,
@@ -266,6 +297,7 @@ impl MachineInstruction for Instruction {
             }
             Self::FlushPinned { .. } | Self::ReloadPinned { .. } => {}
             Self::Binary {
+                operation,
                 destination,
                 left,
                 right,
@@ -273,8 +305,13 @@ impl MachineInstruction for Instruction {
             } => {
                 visit(Operand::Use(left));
 
-                if let Source::Register(right) = right {
-                    visit(Operand::Use(right));
+                match right {
+                    Source::Register(count) if operation.is_shift() => visit(Operand::FixedUse {
+                        register: count,
+                        physical: PhysicalRegister::integer(1),
+                    }),
+                    Source::Register(right) => visit(Operand::Use(right)),
+                    Source::Immediate(_) => {}
                 }
 
                 visit(Operand::Reuse {
@@ -348,6 +385,21 @@ impl MachineInstruction for Instruction {
                 visit(Operand::Use(value));
             }
             Self::ByteSwap {
+                destination,
+                source,
+                ..
+            }
+            | Self::ZeroExtend {
+                destination,
+                source,
+                ..
+            }
+            | Self::SignExtend {
+                destination,
+                source,
+                ..
+            }
+            | Self::CountLeadingZeros {
                 destination,
                 source,
                 ..
@@ -524,6 +576,21 @@ impl fmt::Display for Instruction {
                 source,
                 size,
             } => write!(f, "{destination} = bswap{} {source}", size * 8),
+            Self::ZeroExtend {
+                destination,
+                source,
+                bits,
+            } => write!(f, "{destination} = zext{bits} {source}"),
+            Self::SignExtend {
+                destination,
+                source,
+                bits,
+            } => write!(f, "{destination} = sext{bits} {source}"),
+            Self::CountLeadingZeros {
+                destination,
+                source,
+                bits,
+            } => write!(f, "{destination} = clz{bits} {source}"),
             Self::Call {
                 name,
                 arguments,

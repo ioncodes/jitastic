@@ -164,6 +164,7 @@ fn check_instruction(
         }
         Opcode::Iadd
         | Opcode::Isub
+        | Opcode::Imul
         | Opcode::Band
         | Opcode::Bor
         | Opcode::Bxor
@@ -184,6 +185,22 @@ fn check_instruction(
         Opcode::Bnot => {
             if !instruction.ty.is_int_or_bool() || ty(0) != instruction.ty {
                 bail!("bnot type mismatch");
+            }
+        }
+        Opcode::Zext | Opcode::Sext | Opcode::Trunc => {
+            let (narrow, wide) = if opcode == Opcode::Trunc {
+                (instruction.ty, ty(0))
+            } else {
+                (ty(0), instruction.ty)
+            };
+
+            if !narrow.is_int() || !wide.is_int() || narrow.bits() >= wide.bits() {
+                bail!("{opcode} width mismatch");
+            }
+        }
+        Opcode::Clz => {
+            if !instruction.ty.is_int() || ty(0) != instruction.ty {
+                bail!("clz type mismatch");
             }
         }
         Opcode::Icmp => {

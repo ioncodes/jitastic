@@ -12,6 +12,7 @@ pub enum Opcode {
     SetState,
     Iadd,
     Isub,
+    Imul,
     Band,
     Bor,
     Bxor,
@@ -20,6 +21,10 @@ pub enum Opcode {
     Ashr,
     Rotr,
     Bnot,
+    Zext,
+    Sext,
+    Trunc,
+    Clz,
     Icmp,
     Select,
     Load,
@@ -42,6 +47,7 @@ impl Opcode {
             Opcode::SetState => "set_state",
             Opcode::Iadd => "iadd",
             Opcode::Isub => "isub",
+            Opcode::Imul => "imul",
             Opcode::Band => "band",
             Opcode::Bor => "bor",
             Opcode::Bxor => "bxor",
@@ -50,6 +56,10 @@ impl Opcode {
             Opcode::Ashr => "ashr",
             Opcode::Rotr => "rotr",
             Opcode::Bnot => "bnot",
+            Opcode::Zext => "zext",
+            Opcode::Sext => "sext",
+            Opcode::Trunc => "trunc",
+            Opcode::Clz => "clz",
             Opcode::Icmp => "icmp",
             Opcode::Select => "select",
             Opcode::Load => "load",
@@ -69,12 +79,22 @@ impl Opcode {
         self.is_binary()
             || matches!(
                 self,
-                Opcode::Iconst | Opcode::GetState | Opcode::Bnot | Opcode::Icmp | Opcode::Select
+                Opcode::Iconst
+                    | Opcode::GetState
+                    | Opcode::Bnot
+                    | Opcode::Zext
+                    | Opcode::Sext
+                    | Opcode::Trunc
+                    | Opcode::Clz
+                    | Opcode::Icmp
+                    | Opcode::Select
             )
     }
 
     pub const fn is_binary(self) -> bool {
-        self.is_bitwise() || self.is_shift() || matches!(self, Opcode::Iadd | Opcode::Isub)
+        self.is_bitwise()
+            || self.is_shift()
+            || matches!(self, Opcode::Iadd | Opcode::Isub | Opcode::Imul)
     }
 
     pub const fn is_bitwise(self) -> bool {
@@ -98,7 +118,7 @@ impl Opcode {
     pub const fn is_commutative(self) -> bool {
         matches!(
             self,
-            Opcode::Iadd | Opcode::Band | Opcode::Bor | Opcode::Bxor
+            Opcode::Iadd | Opcode::Imul | Opcode::Band | Opcode::Bor | Opcode::Bxor
         )
     }
 
@@ -112,6 +132,10 @@ impl Opcode {
             | Opcode::PushReturn => 0,
             Opcode::SetState
             | Opcode::Bnot
+            | Opcode::Zext
+            | Opcode::Sext
+            | Opcode::Trunc
+            | Opcode::Clz
             | Opcode::Load
             | Opcode::ExitIf
             | Opcode::JumpIf
@@ -119,6 +143,7 @@ impl Opcode {
             | Opcode::JumpReturn => 1,
             Opcode::Iadd
             | Opcode::Isub
+            | Opcode::Imul
             | Opcode::Band
             | Opcode::Bor
             | Opcode::Bxor
@@ -138,6 +163,7 @@ impl Opcode {
         Some(match self {
             Opcode::Iadd => x.wrapping_add(y),
             Opcode::Isub => x.wrapping_sub(y),
+            Opcode::Imul => x.wrapping_mul(y),
             Opcode::Band => x & y,
             Opcode::Bor => x | y,
             Opcode::Bxor => x ^ y,
@@ -157,7 +183,7 @@ impl fmt::Display for Opcode {
     }
 }
 
-fn sign_extend(x: u64, bits: u32) -> i64 {
+pub(crate) fn sign_extend(x: u64, bits: u32) -> i64 {
     let shift = 64 - bits;
     ((x << shift) as i64) >> shift
 }
@@ -450,6 +476,8 @@ impl Function {
             (opcode, Some(n)) if opcode.is_shift() && n % u64::from(bits) == 0 => {
                 return Simplified::Value(a);
             }
+            (Opcode::Imul, Some(0)) => return Simplified::Const(0),
+            (Opcode::Imul, Some(1)) => return Simplified::Value(a),
             (Opcode::Band, Some(0)) => return Simplified::Value(b),
             (Opcode::Band, Some(mask)) if mask == ty.mask() => return Simplified::Value(a),
             (Opcode::Bor, Some(mask)) if mask == ty.mask() => return Simplified::Value(b),
@@ -526,6 +554,7 @@ impl Function {
             Opcode::SetState => write!(out, " slot{imm}, {a}"),
             Opcode::Iadd
             | Opcode::Isub
+            | Opcode::Imul
             | Opcode::Band
             | Opcode::Bor
             | Opcode::Bxor
@@ -533,7 +562,14 @@ impl Function {
             | Opcode::Lshr
             | Opcode::Ashr
             | Opcode::Rotr => write!(out, " {a}, {b}"),
-            Opcode::Bnot | Opcode::ExitIf | Opcode::JumpIndirect | Opcode::JumpReturn => {
+            Opcode::Bnot
+            | Opcode::Zext
+            | Opcode::Sext
+            | Opcode::Trunc
+            | Opcode::Clz
+            | Opcode::ExitIf
+            | Opcode::JumpIndirect
+            | Opcode::JumpReturn => {
                 write!(out, " {a}")
             }
             Opcode::Icmp => match Condition::try_from(imm) {

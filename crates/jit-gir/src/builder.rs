@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::ir::sign_extend;
 use crate::{
     Call, Condition, Effects, Function, Guest, GuestLayout, GuestMemory, HostFunctionId,
     HostFunctions, InstructionId, Location, Opcode, Optimizations, Simplified, Slot, SlotSet, Type,
@@ -299,6 +300,10 @@ impl FunctionBuilder {
         self.binary(Opcode::Isub, a, b)
     }
 
+    pub fn imul(&mut self, a: Value, b: Value) -> Value {
+        self.binary(Opcode::Imul, a, b)
+    }
+
     pub fn band(&mut self, a: Value, b: Value) -> Value {
         self.binary(Opcode::Band, a, b)
     }
@@ -337,6 +342,58 @@ impl FunctionBuilder {
         }
 
         self.function.push(Opcode::Bnot, ty, [a, Value::NONE], 0)
+    }
+
+    fn convert(&mut self, opcode: Opcode, ty: Type, a: Value) -> Value {
+        let from = self.function.value_type(a);
+
+        let (narrow, wide) = if opcode == Opcode::Trunc {
+            (ty, from)
+        } else {
+            (from, ty)
+        };
+
+        assert!(narrow.is_int() && wide.is_int(), "expected integer types");
+        assert!(narrow.bits() < wide.bits(), "{opcode} width mismatch");
+
+        if let Some(value) = self.const_value(a) {
+            let value = if opcode == Opcode::Sext {
+                sign_extend(value, from.bits()) as u64
+            } else {
+                value
+            };
+
+            return self.iconst(ty, value);
+        }
+
+        self.function.push(opcode, ty, [a, Value::NONE], 0)
+    }
+
+    pub fn zext(&mut self, ty: Type, a: Value) -> Value {
+        self.convert(Opcode::Zext, ty, a)
+    }
+
+    pub fn sext(&mut self, ty: Type, a: Value) -> Value {
+        self.convert(Opcode::Sext, ty, a)
+    }
+
+    pub fn trunc(&mut self, ty: Type, a: Value) -> Value {
+        self.convert(Opcode::Trunc, ty, a)
+    }
+
+    pub fn clz(&mut self, a: Value) -> Value {
+        let ty = self.function.value_type(a);
+
+        assert!(ty.is_int(), "expected integer type");
+
+        if let Some(value) = self.const_value(a) {
+            return self.iconst(
+                ty,
+                u64::from(value.leading_zeros() - (u64::BITS - ty.bits())),
+            );
+        }
+
+        self.function.push(Opcode::Clz, ty, [a, Value::NONE], 0)
     }
 
     pub fn icmp(&mut self, condition: Condition, a: Value, b: Value) -> Value {

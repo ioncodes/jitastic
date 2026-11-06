@@ -474,6 +474,10 @@ impl<F: Frontend> Jit<F> {
         self.builder.frontend()
     }
 
+    pub fn frontend_mut(&mut self) -> &mut F {
+        self.builder.frontend_mut()
+    }
+
     fn dispatch_entry(&self, key: u64) -> &DispatchEntry {
         let table = unsafe { self.dispatch.as_ref() };
 

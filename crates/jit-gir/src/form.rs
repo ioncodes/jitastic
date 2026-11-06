@@ -30,6 +30,10 @@ impl<F: Frontend> BlockBuilder<F> {
         &self.frontend
     }
 
+    pub fn frontend_mut(&mut self) -> &mut F {
+        &mut self.frontend
+    }
+
     pub fn build(
         &mut self,
         memory: &dyn GuestMem,

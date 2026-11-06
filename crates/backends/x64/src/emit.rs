@@ -731,11 +731,20 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                         BinaryOperation::And => self.code.and(destination, immediate)?,
                         BinaryOperation::Or => self.code.or(destination, immediate)?,
                         BinaryOperation::Xor => self.code.xor(destination, immediate)?,
+                        BinaryOperation::Multiply => {
+                            self.code.imul_3(destination, destination, immediate)?
+                        }
                         BinaryOperation::ShiftLeft => {
                             self.code.shl(destination, immediate as u32)?
                         }
                         BinaryOperation::ShiftRightLogical => {
                             self.code.shr(destination, immediate as u32)?
+                        }
+                        BinaryOperation::ShiftRightArithmetic => {
+                            self.code.sar(destination, immediate as u32)?
+                        }
+                        BinaryOperation::RotateRight => {
+                            self.code.ror(destination, immediate as u32)?
                         }
                     }
                 });
@@ -755,11 +764,11 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                         BinaryOperation::And => self.code.and(destination, right)?,
                         BinaryOperation::Or => self.code.or(destination, right)?,
                         BinaryOperation::Xor => self.code.xor(destination, right)?,
-                        BinaryOperation::ShiftLeft | BinaryOperation::ShiftRightLogical => {
-                            return Err(AssemblyError(
-                                "variable shift lowering is not implemented".into(),
-                            ));
-                        }
+                        BinaryOperation::Multiply => self.code.imul_2(destination, right)?,
+                        BinaryOperation::ShiftLeft => self.code.shl(destination, cl)?,
+                        BinaryOperation::ShiftRightLogical => self.code.shr(destination, cl)?,
+                        BinaryOperation::ShiftRightArithmetic => self.code.sar(destination, cl)?,
+                        BinaryOperation::RotateRight => self.code.ror(destination, cl)?,
                     }
                 });
             }
@@ -867,6 +876,33 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     8 => self.code.bswap(GPR64[destination])?,
                     _ => return Err(AssemblyError("invalid byte swap size".into())),
                 }
+            }
+            Instruction::ZeroExtend { bits, .. } => {
+                let destination = register(1);
+
+                match bits {
+                    8 => self.code.movzx(GPR64[destination], GPR8[destination])?,
+                    16 => self.code.movzx(GPR64[destination], GPR16[destination])?,
+                    32 => self.code.mov(GPR32[destination], GPR32[destination])?,
+                    _ => return Err(AssemblyError("invalid zero extension width".into())),
+                }
+            }
+            Instruction::SignExtend { bits, .. } => {
+                let destination = register(1);
+
+                match bits {
+                    8 => self.code.movsx(GPR64[destination], GPR8[destination])?,
+                    16 => self.code.movsx(GPR64[destination], GPR16[destination])?,
+                    32 => self.code.movsxd(GPR64[destination], GPR32[destination])?,
+                    _ => return Err(AssemblyError("invalid sign extension width".into())),
+                }
+            }
+            Instruction::CountLeadingZeros { bits, .. } => {
+                let destination = register(1);
+
+                sized!(bits, "unsupported count width", |gpr| {
+                    self.code.lzcnt(gpr[destination], gpr[destination])?
+                });
             }
             Instruction::Call {
                 address,

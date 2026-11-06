@@ -490,11 +490,14 @@ impl Lowerer {
                 }
                 Opcode::Iadd
                 | Opcode::Isub
+                | Opcode::Imul
                 | Opcode::Band
                 | Opcode::Bor
                 | Opcode::Bxor
                 | Opcode::Shl
-                | Opcode::Lshr => {
+                | Opcode::Lshr
+                | Opcode::Ashr
+                | Opcode::Rotr => {
                     let left_type = self.value_type(function, a)?;
                     let right_type = self.value_type(function, b)?;
 
@@ -509,24 +512,27 @@ impl Lowerer {
                     let operation = match instruction.opcode {
                         Opcode::Iadd => BinaryOperation::Add,
                         Opcode::Isub => BinaryOperation::Subtract,
+                        Opcode::Imul => BinaryOperation::Multiply,
                         Opcode::Band => BinaryOperation::And,
                         Opcode::Bor => BinaryOperation::Or,
                         Opcode::Bxor => BinaryOperation::Xor,
                         Opcode::Shl => BinaryOperation::ShiftLeft,
                         Opcode::Lshr => BinaryOperation::ShiftRightLogical,
+                        Opcode::Ashr => BinaryOperation::ShiftRightArithmetic,
+                        Opcode::Rotr => BinaryOperation::RotateRight,
                         _ => unreachable!(),
                     };
 
                     let bits = self.bits(instruction.ty)?;
 
-                    let right = if matches!(instruction.opcode, Opcode::Shl | Opcode::Lshr) {
-                        let count = function.const_value(b).ok_or_else(|| {
-                            self.error("variable shift lowering is not implemented")
-                        })?;
+                    let right = if operation.is_shift()
+                        && let Some(count) = function.const_value(b)
+                    {
                         Source::Immediate((count % u64::from(bits)) as i32)
                     } else {
                         self.source(function, b, bits)?
                     };
+
                     Some(Instruction::Binary {
                         operation,
                         bits,
@@ -550,6 +556,52 @@ impl Lowerer {
                         destination: result.expect("typed instructions have a result"),
                         left: self.register(function, a)?,
                         right: Source::Immediate(-1),
+                    })
+                }
+                Opcode::Zext | Opcode::Sext | Opcode::Trunc => {
+                    let from = self.value_type(function, a)?;
+
+                    let (narrow, wide) = if instruction.opcode == Opcode::Trunc {
+                        (instruction.ty, from)
+                    } else {
+                        (from, instruction.ty)
+                    };
+
+                    if !narrow.is_int() || !wide.is_int() || narrow.bits() >= wide.bits() {
+                        return Err(self.error(format!("{} width mismatch", instruction.opcode)));
+                    }
+
+                    let destination = result.expect("typed instructions have a result");
+                    let source = self.register(function, a)?;
+                    let bits = narrow.bits();
+
+                    if instruction.opcode == Opcode::Sext {
+                        Some(Instruction::SignExtend {
+                            destination,
+                            source,
+                            bits,
+                        })
+                    } else {
+                        Some(Instruction::ZeroExtend {
+                            destination,
+                            source,
+                            bits,
+                        })
+                    }
+                }
+                Opcode::Clz => {
+                    if !instruction.ty.is_int() || self.value_type(function, a)? != instruction.ty {
+                        return Err(self.error("clz lowering requires an integer operand"));
+                    }
+
+                    if !std::is_x86_feature_detected!("lzcnt") {
+                        return Err(self.error("clz lowering requires lzcnt"));
+                    }
+
+                    Some(Instruction::CountLeadingZeros {
+                        destination: result.expect("typed instructions have a result"),
+                        source: self.register(function, a)?,
+                        bits: self.bits(instruction.ty)?,
                     })
                 }
                 Opcode::Icmp => {
@@ -815,9 +867,6 @@ impl Lowerer {
                         address,
                         scratch: self.new_register(),
                     })
-                }
-                opcode => {
-                    return Err(self.error(format!("{opcode} lowering is not implemented yet")));
                 }
             };
 
