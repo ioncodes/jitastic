@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::{
     Call, Condition, Effects, Function, Guest, GuestLayout, GuestMemory, HostFunctionId,
     HostFunctions, InstructionId, Location, Opcode, Optimizations, Simplified, Slot, SlotSet, Type,
@@ -24,6 +26,7 @@ pub struct FunctionBuilder {
     masks: Vec<(Value, Value)>,
     cached: Option<CachedAccess>,
     assumed: SlotSet,
+    consts: HashMap<(Type, u64), Value>,
 }
 
 impl FunctionBuilder {
@@ -46,6 +49,7 @@ impl FunctionBuilder {
             masks: Vec::new(),
             cached: None,
             assumed: SlotSet::empty(),
+            consts: HashMap::new(),
         }
     }
 
@@ -56,6 +60,7 @@ impl FunctionBuilder {
         self.masks.clear();
         self.cached = None;
         self.assumed.clear();
+        self.consts.clear();
     }
 
     pub fn function(&self) -> &Function {
@@ -110,7 +115,16 @@ impl FunctionBuilder {
     pub fn iconst(&mut self, ty: Type, value: u64) -> Value {
         assert!(ty.is_int_or_bool(), "expected integer or boolean type");
 
-        self.function.push_const(ty, value)
+        let value = value & ty.mask();
+
+        if let Some(&constant) = self.consts.get(&(ty, value)) {
+            return constant;
+        }
+
+        let constant = self.function.push_const(ty, value);
+        self.consts.insert((ty, value), constant);
+
+        constant
     }
 
     pub fn bconst(&mut self, value: bool) -> Value {

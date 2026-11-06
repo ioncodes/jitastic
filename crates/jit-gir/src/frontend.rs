@@ -69,16 +69,16 @@ pub trait Frontend {
 
     fn ends_block(&self, instruction: &Self::Decoded) -> bool;
 
-    fn begin_block(&self, _builder: &mut FunctionBuilder, _at: Self::Location) {}
+    fn begin_block(&mut self, _builder: &mut FunctionBuilder, _at: Self::Location) {}
 
     fn translate(
-        &self,
+        &mut self,
         builder: &mut FunctionBuilder,
         instruction: &Self::Decoded,
         at: Self::Location,
     );
 
-    fn finish_block(&self, builder: &mut FunctionBuilder, next: Self::Location);
+    fn finish_block(&mut self, builder: &mut FunctionBuilder, next: Self::Location);
 
     fn write_location(&self, state: &mut Self::State, at: Self::Location);
 }

@@ -31,6 +31,7 @@ impl std::error::Error for LowerError {}
 pub struct Lowerer {
     convention: CallingConvention,
     access: MemoryAccess,
+    memory_effects: Effects,
     optimizations: Optimizations,
     pinned: Vec<PinnedField>,
     slot_pins: Vec<Option<PinnedField>>,
@@ -46,6 +47,7 @@ impl Default for Lowerer {
         Self::new(
             CallingConvention::native(),
             MemoryAccess::Direct,
+            Effects::ALL,
             Optimizations::default(),
             Vec::new(),
         )
@@ -56,12 +58,14 @@ impl Lowerer {
     pub fn new(
         convention: CallingConvention,
         access: MemoryAccess,
+        memory_effects: Effects,
         optimizations: Optimizations,
         pinned: Vec<PinnedField>,
     ) -> Self {
         Self {
             convention,
             access,
+            memory_effects,
             optimizations,
             pinned,
             slot_pins: Vec::new(),
@@ -606,7 +610,7 @@ impl Lowerer {
                                 bits,
                                 convention: self.convention,
                             };
-                            self.callback(function, index, load, Effects::ALL);
+                            self.callback(function, index, load, self.memory_effects);
 
                             None
                         }
@@ -639,7 +643,7 @@ impl Lowerer {
                                 size,
                                 convention: self.convention,
                             };
-                            self.callback(function, index, store, Effects::ALL);
+                            self.callback(function, index, store, self.memory_effects);
 
                             None
                         }

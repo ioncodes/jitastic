@@ -172,12 +172,12 @@ impl Frontend for BrainfuckFrontend {
         matches!(instruction, Command::Loop { .. })
     }
 
-    fn begin_block(&self, builder: &mut FunctionBuilder, at: u64) {
+    fn begin_block(&mut self, builder: &mut FunctionBuilder, at: u64) {
         builder.set_name(format!("brainfuck_{at}"));
         builder.assume(self.pc, at);
     }
 
-    fn translate(&self, builder: &mut FunctionBuilder, instruction: &Command, at: u64) {
+    fn translate(&mut self, builder: &mut FunctionBuilder, instruction: &Command, at: u64) {
         let pointer = builder.get_state(self.pointer);
 
         match *instruction {
@@ -230,7 +230,7 @@ impl Frontend for BrainfuckFrontend {
         }
     }
 
-    fn finish_block(&self, builder: &mut FunctionBuilder, next: u64) {
+    fn finish_block(&mut self, builder: &mut FunctionBuilder, next: u64) {
         if next >= self.end {
             self.exit_at(builder, next);
         } else {

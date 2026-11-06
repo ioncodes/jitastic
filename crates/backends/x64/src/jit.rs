@@ -7,8 +7,8 @@ use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
 use jit_gir::{
-    BlockBuilder, Frontend, Function, Guest, GuestMem, Location, Opcode, Optimizations, SlotLayout,
-    SlotSet, Type,
+    BlockBuilder, Effects, Frontend, Function, Guest, GuestMem, Location, Opcode, Optimizations,
+    SlotLayout, SlotSet, Type,
 };
 use jit_mir::{Allocation, AllocationError, LocalAllocator, MachineFunction};
 use jit_rt::{CodeArena, DataMemory, MemoryAccess};
@@ -26,6 +26,7 @@ use crate::{
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub access: MemoryAccess,
+    pub memory_effects: Effects,
     pub linking: bool,
     pub arena_capacity: usize,
     pub max_block_instructions: usize,
@@ -38,6 +39,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             access: MemoryAccess::Direct,
+            memory_effects: Effects::ALL,
             linking: true,
             arena_capacity: 16 << 20,
             max_block_instructions: 64,
@@ -304,6 +306,7 @@ impl<S> Compiler<S> {
                 lowerer: Lowerer::new(
                     CallingConvention::native(),
                     config.access,
+                    config.memory_effects,
                     config.optimizations,
                     fields.clone(),
                 ),
