@@ -239,8 +239,8 @@ impl<S> Block<S> {
     }
 }
 
-pub struct Compiler<'g, S> {
-    guest: &'g Guest,
+pub struct Compiler<S> {
+    guest: Guest,
     config: Config,
     pipeline: Pipeline,
     registers: Registers,
@@ -248,8 +248,8 @@ pub struct Compiler<'g, S> {
     _state: PhantomData<fn(&mut S)>,
 }
 
-impl<'g, S> Compiler<'g, S> {
-    pub fn new(guest: &'g Guest, config: Config) -> Result<Self, JitError> {
+impl<S> Compiler<S> {
+    pub fn new(guest: &Guest, config: Config) -> Result<Self, JitError> {
         let slots = &guest.layout.slots;
 
         for slot in slots {
@@ -297,7 +297,7 @@ impl<'g, S> Compiler<'g, S> {
         }
 
         Ok(Self {
-            guest,
+            guest: guest.clone(),
             config,
             pipeline: Pipeline {
                 optimizations: config.optimizations,
@@ -316,7 +316,7 @@ impl<'g, S> Compiler<'g, S> {
     }
 
     pub fn compile(&mut self, function: &Function) -> Result<Block<S>, JitError> {
-        self.pipeline.run(self.guest, &self.registers, function)?;
+        self.pipeline.run(&self.guest, &self.registers, function)?;
 
         let code = assemble_standalone(
             self.pipeline.machine(),
@@ -360,7 +360,7 @@ impl<'g, S> Compiler<'g, S> {
         registers: &Registers,
         environment: &mut LinkEnvironment<'_>,
     ) -> Result<LinkedBlock, JitError> {
-        self.pipeline.run(self.guest, registers, function)?;
+        self.pipeline.run(&self.guest, registers, function)?;
 
         let code = assemble_linked(
             self.pipeline.machine(),
@@ -417,9 +417,9 @@ fn overlaps(slots: &[SlotLayout], index: usize) -> bool {
     })
 }
 
-pub struct Jit<'a, F: Frontend> {
-    builder: BlockBuilder<'a, F>,
-    compiler: Compiler<'a, F::State>,
+pub struct Jit<F: Frontend> {
+    builder: BlockBuilder<F>,
+    compiler: Compiler<F::State>,
     registers: Registers,
     lookup: HashMap<u64, LinkedBlock>,
     empty: NonNull<EntryCell>,
@@ -433,8 +433,8 @@ pub struct Jit<'a, F: Frontend> {
     poisoned: bool,
 }
 
-impl<'a, F: Frontend> Jit<'a, F> {
-    pub fn new(frontend: &'a F, config: Config) -> Result<Self, JitError> {
+impl<F: Frontend> Jit<F> {
+    pub fn new(frontend: F, config: Config) -> Result<Self, JitError> {
         let compiler = Compiler::new(frontend.guest(), config)?;
         let registers = Registers::linked(compiler.registers.fields.clone())?;
         let (enter, exit) = create_trampoline(&compiler.arena, &registers)?;
@@ -467,6 +467,10 @@ impl<'a, F: Frontend> Jit<'a, F> {
         })
     }
 
+    pub fn frontend(&self) -> &F {
+        self.builder.frontend()
+    }
+
     fn dispatch_entry(&self, key: u64) -> &DispatchEntry {
         let table = unsafe { self.dispatch.as_ref() };
 
@@ -492,7 +496,6 @@ impl<'a, F: Frontend> Jit<'a, F> {
             _ => (ptr::null_mut(), 0),
         };
 
-        let frontend = self.builder.frontend();
         let mut key = at.key();
 
         loop {
@@ -527,7 +530,9 @@ impl<'a, F: Frontend> Jit<'a, F> {
                 return Ok(());
             }
 
-            frontend.write_location(state, F::Location::from_key(key));
+            self.builder
+                .frontend()
+                .write_location(state, F::Location::from_key(key));
         }
     }
 
@@ -601,7 +606,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
     pub fn listing(&mut self, code: &dyn GuestMem, at: F::Location) -> Result<Listing, JitError> {
         self.precompile(code, at)?;
 
-        let guest = self.compiler.guest;
+        let guest = &self.compiler.guest;
         let block = self
             .builder
             .build(code, at)
@@ -676,7 +681,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
     }
 }
 
-impl<F: Frontend> Drop for Jit<'_, F> {
+impl<F: Frontend> Drop for Jit<F> {
     fn drop(&mut self) {
         self.links.clear();
         self.cells.clear();

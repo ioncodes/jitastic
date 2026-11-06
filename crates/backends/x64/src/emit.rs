@@ -731,6 +731,12 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                         BinaryOperation::And => self.code.and(destination, immediate)?,
                         BinaryOperation::Or => self.code.or(destination, immediate)?,
                         BinaryOperation::Xor => self.code.xor(destination, immediate)?,
+                        BinaryOperation::ShiftLeft => {
+                            self.code.shl(destination, immediate as u32)?
+                        }
+                        BinaryOperation::ShiftRightLogical => {
+                            self.code.shr(destination, immediate as u32)?
+                        }
                     }
                 });
             }
@@ -749,6 +755,11 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                         BinaryOperation::And => self.code.and(destination, right)?,
                         BinaryOperation::Or => self.code.or(destination, right)?,
                         BinaryOperation::Xor => self.code.xor(destination, right)?,
+                        BinaryOperation::ShiftLeft | BinaryOperation::ShiftRightLogical => {
+                            return Err(AssemblyError(
+                                "variable shift lowering is not implemented".into(),
+                            ));
+                        }
                     }
                 });
             }

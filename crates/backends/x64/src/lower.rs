@@ -484,7 +484,13 @@ impl Lowerer {
                         }
                     }
                 }
-                Opcode::Iadd | Opcode::Isub | Opcode::Band | Opcode::Bor | Opcode::Bxor => {
+                Opcode::Iadd
+                | Opcode::Isub
+                | Opcode::Band
+                | Opcode::Bor
+                | Opcode::Bxor
+                | Opcode::Shl
+                | Opcode::Lshr => {
                     let left_type = self.value_type(function, a)?;
                     let right_type = self.value_type(function, b)?;
 
@@ -502,17 +508,27 @@ impl Lowerer {
                         Opcode::Band => BinaryOperation::And,
                         Opcode::Bor => BinaryOperation::Or,
                         Opcode::Bxor => BinaryOperation::Xor,
+                        Opcode::Shl => BinaryOperation::ShiftLeft,
+                        Opcode::Lshr => BinaryOperation::ShiftRightLogical,
                         _ => unreachable!(),
                     };
 
                     let bits = self.bits(instruction.ty)?;
 
+                    let right = if matches!(instruction.opcode, Opcode::Shl | Opcode::Lshr) {
+                        let count = function.const_value(b).ok_or_else(|| {
+                            self.error("variable shift lowering is not implemented")
+                        })?;
+                        Source::Immediate((count % u64::from(bits)) as i32)
+                    } else {
+                        self.source(function, b, bits)?
+                    };
                     Some(Instruction::Binary {
                         operation,
                         bits,
                         destination: result.expect("typed instructions have a result"),
                         left: self.register(function, a)?,
-                        right: self.source(function, b, bits)?,
+                        right,
                     })
                 }
                 Opcode::Icmp => {

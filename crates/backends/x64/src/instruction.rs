@@ -54,6 +54,8 @@ pub enum BinaryOperation {
     And,
     Or,
     Xor,
+    ShiftLeft,
+    ShiftRightLogical,
 }
 
 impl BinaryOperation {
@@ -64,6 +66,8 @@ impl BinaryOperation {
             Self::And => "and",
             Self::Or => "or",
             Self::Xor => "xor",
+            Self::ShiftLeft => "shl",
+            Self::ShiftRightLogical => "lshr",
         }
     }
 }

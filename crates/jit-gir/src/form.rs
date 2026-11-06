@@ -7,25 +7,27 @@ pub struct Block<'a, L> {
     pub next: L,
 }
 
-pub struct BlockBuilder<'a, F: Frontend> {
-    frontend: &'a F,
-    builder: FunctionBuilder<'a>,
+pub struct BlockBuilder<F: Frontend> {
+    frontend: F,
+    builder: FunctionBuilder,
     max_instructions: usize,
 }
 
-impl<'a, F: Frontend> BlockBuilder<'a, F> {
-    pub fn new(frontend: &'a F, max_instructions: usize, optimizations: Optimizations) -> Self {
+impl<F: Frontend> BlockBuilder<F> {
+    pub fn new(frontend: F, max_instructions: usize, optimizations: Optimizations) -> Self {
         assert!(max_instructions > 0, "instruction limit must be positive");
+
+        let builder = FunctionBuilder::new(frontend.guest(), optimizations);
 
         Self {
             frontend,
-            builder: FunctionBuilder::new(frontend.guest(), optimizations),
+            builder,
             max_instructions,
         }
     }
 
-    pub fn frontend(&self) -> &'a F {
-        self.frontend
+    pub fn frontend(&self) -> &F {
+        &self.frontend
     }
 
     pub fn build(

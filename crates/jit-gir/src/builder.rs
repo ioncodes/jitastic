@@ -13,9 +13,9 @@ struct CachedAccess {
 }
 
 #[derive(Debug)]
-pub struct FunctionBuilder<'a> {
-    layout: &'a GuestLayout,
-    host: &'a HostFunctions,
+pub struct FunctionBuilder {
+    layout: GuestLayout,
+    host: HostFunctions,
     memory: Option<GuestMemory>,
     optimizations: Optimizations,
     function: Function,
@@ -26,8 +26,8 @@ pub struct FunctionBuilder<'a> {
     assumed: SlotSet,
 }
 
-impl<'a> FunctionBuilder<'a> {
-    pub fn new(guest: &'a Guest, optimizations: Optimizations) -> Self {
+impl FunctionBuilder {
+    pub fn new(guest: &Guest, optimizations: Optimizations) -> Self {
         let layout = &guest.layout;
 
         assert!(
@@ -36,8 +36,8 @@ impl<'a> FunctionBuilder<'a> {
         );
 
         Self {
-            layout,
-            host: &guest.host_functions,
+            layout: layout.clone(),
+            host: guest.host_functions.clone(),
             memory: guest.memory,
             optimizations,
             function: Function::default(),

@@ -34,12 +34,12 @@ fn main() {
         pinned: SlotSet::from_iter([frontend.pointer()]),
         ..Config::default()
     };
-    let mut jit = Jit::new(&frontend, config).expect("cannot create the JIT");
+    let mut jit = Jit::new(frontend, config).expect("cannot create the JIT");
     let mut tape = vec![0u8; TAPE_SIZE as usize];
     let mut context = Context::default();
     let started = Instant::now();
 
-    if frontend.end() != 0 {
+    if jit.frontend().end() != 0 {
         jit.run(&memory, 0, &mut context, DataMemory::Direct(&mut tape))
             .unwrap_or_else(|error| panic!("{error}"));
     }
@@ -55,7 +55,7 @@ fn main() {
 
     #[cfg(feature = "dump")]
     {
-        let guest = jit_gir::Frontend::guest(&frontend);
+        let guest = jit_gir::Frontend::guest(jit.frontend());
         let mut locations: Vec<u64> = jit.locations().collect();
         locations.sort_unstable();
 
