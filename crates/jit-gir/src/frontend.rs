@@ -5,6 +5,10 @@ use crate::{FunctionBuilder, Guest};
 
 pub trait GuestMem {
     fn read(&self, address: u64, buffer: &mut [u8]) -> bool;
+
+    fn page(&self, _address: u64) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

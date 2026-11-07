@@ -5,22 +5,25 @@ use std::io;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use jit_gir::{
     BlockBuilder, Effects, Frontend, Function, Guest, GuestMem, Location, Opcode, Optimizations,
     SlotLayout, SlotSet, Type,
 };
 use jit_mir::{Allocation, AllocationError, LocalAllocator, MachineFunction};
-use jit_rt::{CodeArena, DataMemory, MemoryAccess};
+use jit_rt::{CodeArena, DataMemory, Fastmem, MemoryAccess};
 
 use crate::emit::{assemble_linked, assemble_standalone};
 use crate::link::{
     self, DISPATCH_SLOTS, DispatchEntry, DispatchTable, EntryCell, LinkEnvironment, LinkTable,
     LinkedEntry, Patch, Registers, ReturnRing, RunContext, RunEntry, SiteCells,
 };
+use crate::patch::{FaultError, PatchError};
 use crate::{
-    AssemblyError, CallingConvention, ContextSlot, EntryPoint, Instruction, LowerError, Lowerer,
-    PinnedField,
+    AssemblyError, CallingConvention, ContextSlot, EntryPoint, FaultResult, Instruction,
+    LowerError, Lowerer, PatchSite, PinnedField, Trampoline, TrampolineInstance,
+    collect_trampolines,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -134,11 +137,41 @@ impl Requirement {
     }
 }
 
-#[derive(Clone, Copy)]
 struct LinkedBlock {
     entry: LinkedEntry,
     length: usize,
     required_memory: usize,
+    patch_sites: Vec<PatchSite>,
+    trampolines: Vec<TrampolineInstance>,
+}
+
+impl LinkedBlock {
+    fn contains(&self, address: *const u8) -> bool {
+        let start = self.entry as usize;
+        let address = address as usize;
+
+        address >= start && address - start < self.length
+    }
+
+    fn patch(&self, site: &PatchSite, arena: &CodeArena) -> Result<(), PatchError> {
+        let trampoline = self
+            .trampolines
+            .iter()
+            .find(|instance| instance.trampoline == Trampoline::from(site))
+            .ok_or(PatchError::MissingTrampoline)?;
+        let mut bytes = [0x90; 15];
+        let length = site.continuation_offset.saturating_sub(site.offset);
+
+        let address = unsafe { self.entry.add(site.offset) };
+        let relative = trampoline.address as i128 - (address as i128 + 5);
+        let relative = i32::try_from(relative).map_err(|_| PatchError::TrampolineOutOfRange)?;
+
+        // hacky as fuck but sue me
+        bytes[0] = 0xe8;
+        bytes[1..5].copy_from_slice(&relative.to_le_bytes());
+
+        unsafe { arena.patch(address, &bytes[..length]) }.map_err(|_| PatchError::WriteFailed)
+    }
 }
 
 fn create_trampoline(
@@ -210,6 +243,8 @@ pub struct Block<S> {
     entry: EntryPoint,
     length: usize,
     memory: Requirement,
+    patch_sites: Vec<PatchSite>,
+    trampolines: Vec<TrampolineInstance>,
     _arena: Rc<CodeArena>,
     _state: PhantomData<fn(&mut S)>,
 }
@@ -226,14 +261,15 @@ impl<S> Block<S> {
             (Requirement::Callbacks, DataMemory::Callbacks(callbacks)) => {
                 ptr::from_ref(callbacks).cast_mut().cast()
             }
-            (Requirement::Direct(length), DataMemory::Direct(bytes)) => {
+            (Requirement::Direct(length), DataMemory::Direct(memory)) => {
                 assert!(
-                    bytes.len() >= length,
+                    memory.size >= length,
                     "direct guest memory must be at least {length} bytes"
                 );
 
-                bytes.as_mut_ptr()
+                memory.base
             }
+            (Requirement::Direct(_), DataMemory::Fastmem(memory)) => memory.direct.base,
             (requirement, _) => panic!("block expects {requirement:?} guest memory"),
         };
 
@@ -262,7 +298,7 @@ impl<S> Compiler<S> {
             }
         }
 
-        if config.access == MemoryAccess::Direct
+        if matches!(config.access, MemoryAccess::Direct | MemoryAccess::Fastmem)
             && let Some(memory) = guest.memory
         {
             let mask =
@@ -318,7 +354,11 @@ impl<S> Compiler<S> {
         })
     }
 
-    pub fn compile(&mut self, function: &Function) -> Result<Block<S>, JitError> {
+    pub fn compile(
+        &mut self,
+        function: &Function,
+        memory: &DataMemory<'_>,
+    ) -> Result<Block<S>, JitError> {
         self.pipeline.run(&self.guest, &self.registers, function)?;
 
         let code = assemble_standalone(
@@ -327,12 +367,15 @@ impl<S> Compiler<S> {
             CallingConvention::native(),
             &self.registers,
         )?;
-        let entry = self.arena.allocate(&code)?;
+        let length = code.bytes.len();
+        let (entry, trampolines) = self.allocate_block(code.bytes, &code.patch_sites, memory)?;
 
         Ok(Block {
             entry: unsafe { std::mem::transmute::<*const u8, EntryPoint>(entry) },
-            length: code.len(),
+            length,
             memory: self.memory_requirement(),
+            patch_sites: code.patch_sites,
+            trampolines,
             _arena: Rc::clone(&self.arena),
             _state: PhantomData,
         })
@@ -350,10 +393,40 @@ impl<S> Compiler<S> {
         ) {
             (0, _, _) | (_, _, None) => Requirement::None,
             (_, MemoryAccess::Callbacks, _) => Requirement::Callbacks,
-            (size, MemoryAccess::Direct, Some(memory)) => {
+            (size, MemoryAccess::Direct | MemoryAccess::Fastmem, Some(memory)) => {
                 Requirement::Direct(memory.address_mask() as usize + size as usize)
             }
         }
+    }
+
+    fn allocate_block(
+        &self,
+        mut bytes: Vec<u8>,
+        sites: &[PatchSite],
+        memory: &DataMemory<'_>,
+    ) -> Result<(*const u8, Vec<TrampolineInstance>), JitError> {
+        let mut offsets = Vec::new();
+
+        if let (MemoryAccess::Fastmem, DataMemory::Fastmem(fastmem), Some(memory)) =
+            (self.config.access, memory, self.guest.memory)
+        {
+            for trampoline in collect_trampolines(sites) {
+                let offset = bytes.len();
+                bytes.extend(trampoline.generate(memory.endian, &fastmem.callbacks)?);
+                offsets.push((trampoline, offset));
+            }
+        }
+
+        let entry = self.arena.allocate(&bytes)?;
+        let trampolines = offsets
+            .into_iter()
+            .map(|(trampoline, offset)| TrampolineInstance {
+                trampoline,
+                address: unsafe { entry.add(offset) },
+            })
+            .collect();
+
+        Ok((entry, trampolines))
     }
 
     fn compile_linked(
@@ -362,6 +435,7 @@ impl<S> Compiler<S> {
         key: u64,
         registers: &Registers,
         environment: &mut LinkEnvironment<'_>,
+        memory: &DataMemory<'_>,
     ) -> Result<LinkedBlock, JitError> {
         self.pipeline.run(&self.guest, registers, function)?;
 
@@ -372,7 +446,8 @@ impl<S> Compiler<S> {
             registers,
             environment,
         )?;
-        let entry = self.arena.allocate(&code.bytes)?;
+        let length = code.bytes.len();
+        let (entry, trampolines) = self.allocate_block(code.bytes, &code.patch_sites, memory)?;
         let links = &mut *environment.links;
 
         for edge in code.edges {
@@ -402,8 +477,10 @@ impl<S> Compiler<S> {
 
         Ok(LinkedBlock {
             entry,
-            length: code.bytes.len(),
+            length,
             required_memory: self.memory_requirement().length(),
+            patch_sites: code.patch_sites,
+            trampolines,
         })
     }
 }
@@ -420,11 +497,13 @@ fn overlaps(slots: &[SlotLayout], index: usize) -> bool {
     })
 }
 
-pub struct Jit<F: Frontend> {
+pub struct Jit<'a, F: Frontend> {
     builder: BlockBuilder<F>,
     compiler: Compiler<F::State>,
     registers: Registers,
     lookup: HashMap<u64, LinkedBlock>,
+    pages: HashMap<u64, Vec<u64>>,
+    block_pages: HashMap<u64, Vec<u64>>,
     empty: NonNull<EntryCell>,
     dispatch: NonNull<DispatchTable>,
     cells: SiteCells,
@@ -433,18 +512,22 @@ pub struct Jit<F: Frontend> {
     enter: RunEntry,
     exit: *const u8,
     required_memory: usize,
+    memory: DataMemory<'a>,
     poisoned: bool,
 }
 
-impl<F: Frontend> Jit<F> {
-    pub fn new(frontend: F, config: Config) -> Result<Self, JitError> {
+impl<'a, F: Frontend> Jit<'a, F> {
+    pub fn new(frontend: F, config: Config, memory: DataMemory<'a>) -> Result<Self, JitError> {
         let compiler = Compiler::new(frontend.guest(), config)?;
         let registers = Registers::linked(compiler.registers.fields.clone())?;
         let (enter, exit) = create_trampoline(&compiler.arena, &registers)?;
 
         let mut optimizations = config.optimizations;
 
-        if config.access == MemoryAccess::Callbacks {
+        if matches!(
+            config.access,
+            MemoryAccess::Callbacks | MemoryAccess::Fastmem
+        ) {
             optimizations.forward_stores = false;
         }
 
@@ -458,6 +541,8 @@ impl<F: Frontend> Jit<F> {
             compiler,
             registers,
             lookup: HashMap::new(),
+            pages: HashMap::new(),
+            block_pages: HashMap::new(),
             empty,
             dispatch: NonNull::from(Box::leak(table)),
             cells: SiteCells::default(),
@@ -466,6 +551,7 @@ impl<F: Frontend> Jit<F> {
             enter,
             exit,
             required_memory: 0,
+            memory,
             poisoned: false,
         })
     }
@@ -474,8 +560,45 @@ impl<F: Frontend> Jit<F> {
         self.builder.frontend()
     }
 
-    pub fn frontend_mut(&mut self) -> &mut F {
-        self.builder.frontend_mut()
+    pub fn handle_fault(
+        &self,
+        instruction_address: *const u8,
+        fault_address: *const u8,
+    ) -> Result<FaultResult, FaultError> {
+        if !self.compiler.arena.contains(instruction_address) {
+            return Ok(FaultResult::NotOurs);
+        }
+
+        if !matches!(self.compiler.config.access, MemoryAccess::Fastmem) {
+            return Err(FaultError::NotFastmem);
+        }
+
+        let DataMemory::Fastmem(memory) = &self.memory else {
+            return Err(FaultError::NotFastmem);
+        };
+        if !memory.direct.contains(fault_address) {
+            return Err(FaultError::AddressOutsideFastmem);
+        }
+
+        let address = instruction_address as usize;
+        // TODO: do something less stupid here
+        let Some(block) = self
+            .lookup
+            .values()
+            .find(|block| block.contains(instruction_address))
+        else {
+            return Err(FaultError::MissingBlock);
+        };
+
+        let offset = address - block.entry as usize;
+        let Some(site) = block.patch_sites.iter().find(|site| site.offset == offset) else {
+            return Err(FaultError::MissingPatchSite);
+        };
+
+        block
+            .patch(site, &self.compiler.arena)
+            .map_err(FaultError::Patch)?;
+        Ok(FaultResult::Handled)
     }
 
     fn dispatch_entry(&self, key: u64) -> &DispatchEntry {
@@ -489,16 +612,19 @@ impl<F: Frontend> Jit<F> {
         code: &dyn GuestMem,
         at: F::Location,
         state: &mut F::State,
-        memory: DataMemory<'_>,
+        signal_pointer: &AtomicPtr<()>,
     ) -> Result<(), JitError> {
         if self.poisoned {
             return Err(JitError::CacheUnavailable);
         }
 
-        let (memory, memory_limit) = match (self.compiler.config.access, memory) {
-            (MemoryAccess::Direct, DataMemory::Direct(bytes)) => (bytes.as_mut_ptr(), bytes.len()),
+        let (memory, memory_limit) = match (self.compiler.config.access, &self.memory) {
+            (
+                MemoryAccess::Direct | MemoryAccess::Fastmem,
+                DataMemory::Direct(memory) | DataMemory::Fastmem(Fastmem { direct: memory, .. }),
+            ) => (memory.base, memory.size),
             (MemoryAccess::Callbacks, DataMemory::Callbacks(callbacks)) => {
-                (ptr::from_ref(callbacks).cast_mut().cast(), 1)
+                (ptr::from_ref(*callbacks).cast_mut().cast(), 1)
             }
             _ => (ptr::null_mut(), 0),
         };
@@ -515,7 +641,7 @@ impl<F: Frontend> Jit<F> {
             }
 
             if entry.is_null() {
-                entry = self.miss(code, key)?.entry;
+                entry = self.miss(code, key)?;
             }
 
             if self.required_memory > memory_limit {
@@ -529,7 +655,11 @@ impl<F: Frontend> Jit<F> {
                 dispatch: self.dispatch.as_ptr().cast(),
             };
 
-            unsafe { (self.enter)(ptr::from_mut(state).cast(), memory, &mut context, entry) };
+            let enter = self.enter;
+            signal_pointer.store(ptr::from_mut(self).cast(), Ordering::Release);
+
+            unsafe { enter(ptr::from_mut(state).cast(), memory, &mut context, entry) };
+            signal_pointer.store(ptr::null_mut(), Ordering::Release);
 
             key = context.next;
 
@@ -545,14 +675,15 @@ impl<F: Frontend> Jit<F> {
 
     #[cold]
     #[inline(never)]
-    fn miss(&mut self, code: &dyn GuestMem, key: u64) -> Result<LinkedBlock, JitError> {
-        let compiled = match self.lookup.entry(key) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
+    fn miss(&mut self, code: &dyn GuestMem, key: u64) -> Result<LinkedEntry, JitError> {
+        let entry = match self.lookup.get(&key) {
+            Some(block) => block.entry,
+            None => {
                 let block = self
                     .builder
                     .build(code, F::Location::from_key(key))
                     .ok_or(JitError::Translate(key))?;
+                let pages = block.pages;
 
                 let mut environment = LinkEnvironment {
                     linking: self.compiler.config.linking,
@@ -565,7 +696,13 @@ impl<F: Frontend> Jit<F> {
 
                 let compiled = self
                     .compiler
-                    .compile_linked(block.function, key, &self.registers, &mut environment)
+                    .compile_linked(
+                        block.function,
+                        key,
+                        &self.registers,
+                        &mut environment,
+                        &self.memory,
+                    )
                     .inspect_err(|error| {
                         if matches!(error, JitError::Patch(_)) {
                             self.poisoned = true;
@@ -574,7 +711,17 @@ impl<F: Frontend> Jit<F> {
 
                 self.required_memory = self.required_memory.max(compiled.required_memory);
 
-                *entry.insert(compiled)
+                for &page in &pages {
+                    self.pages.entry(page).or_default().push(key);
+                }
+
+                if !pages.is_empty() {
+                    self.block_pages.insert(key, pages);
+                }
+
+                let entry = compiled.entry;
+                self.lookup.insert(key, compiled);
+                entry
             }
         };
 
@@ -583,7 +730,7 @@ impl<F: Frontend> Jit<F> {
         dispatch.tag.set(key);
         dispatch.link.set(link);
 
-        Ok(compiled)
+        Ok(entry)
     }
 
     pub fn block_count(&self) -> usize {
@@ -655,10 +802,41 @@ impl<F: Frontend> Jit<F> {
 
         self.lookup.remove(&key);
 
+        for page in self.block_pages.remove(&key).unwrap_or_default() {
+            let Entry::Occupied(mut blocks) = self.pages.entry(page) else {
+                continue;
+            };
+
+            blocks.get_mut().retain(|&block| block != key);
+
+            if blocks.get().is_empty() {
+                blocks.remove();
+            }
+        }
+
         let dispatch = self.dispatch_entry(key);
 
         if dispatch.tag.get() == key {
             dispatch.reset(self.empty.as_ptr());
+        }
+
+        Ok(())
+    }
+
+    pub fn retain_pages(&mut self, mut keep: impl FnMut(u64) -> bool) -> Result<(), JitError> {
+        let mut stale = Vec::new();
+
+        for (&page, blocks) in &self.pages {
+            if !keep(page) {
+                stale.extend_from_slice(blocks);
+            }
+        }
+
+        stale.sort_unstable();
+        stale.dedup();
+
+        for key in stale {
+            self.invalidate(F::Location::from_key(key))?;
         }
 
         Ok(())
@@ -670,6 +848,8 @@ impl<F: Frontend> Jit<F> {
         let empty = self.empty.as_ptr();
 
         self.lookup.clear();
+        self.pages.clear();
+        self.block_pages.clear();
 
         for entry in unsafe { self.dispatch.as_ref() } {
             entry.reset(empty);
@@ -688,7 +868,7 @@ impl<F: Frontend> Jit<F> {
     }
 }
 
-impl<F: Frontend> Drop for Jit<F> {
+impl<F: Frontend> Drop for Jit<'_, F> {
     fn drop(&mut self) {
         self.links.clear();
         self.cells.clear();

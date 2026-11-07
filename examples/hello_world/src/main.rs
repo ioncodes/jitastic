@@ -63,7 +63,7 @@ fn main() {
     let mut compiler: Compiler<State> =
         Compiler::new(&guest, config).expect("cannot create the compiler");
     let block = compiler
-        .compile(builder.function())
+        .compile(builder.function(), &DataMemory::None)
         .expect("cannot compile hello_world");
     let compile = start.elapsed();
 
