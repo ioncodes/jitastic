@@ -8,7 +8,7 @@ use jit_mir::PhysicalRegister;
 use jit_rt::CodeArena;
 
 use crate::emit::{ALLOCATABLE_REGISTERS, GPR32, GPR64};
-use crate::{AssemblyError, CallingConvention, PinnedField};
+use crate::{AssemblyError, CallingConvention, PatchSite, PinnedField};
 
 const LINK_REGISTERS: [PhysicalRegister; 10] = [
     PhysicalRegister::integer(0),
@@ -317,6 +317,7 @@ pub(crate) struct Relocation {
 pub(crate) struct LinkedCode {
     pub bytes: Vec<u8>,
     pub edges: Vec<Relocation>,
+    pub patch_sites: Vec<PatchSite>,
 }
 
 #[repr(C)]

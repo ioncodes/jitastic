@@ -594,7 +594,9 @@ impl Lowerer {
 
                             None
                         }
-                        (Opcode::Load, MemoryAccess::Direct) if swap => {
+                        (Opcode::Load, MemoryAccess::Direct | MemoryAccess::Fastmem)
+                            if swap =>
+                        {
                             let loaded = self.new_register();
 
                             self.function.instructions.push(Instruction::LoadDirect {
@@ -610,12 +612,14 @@ impl Lowerer {
                                 size,
                             })
                         }
-                        (Opcode::Load, MemoryAccess::Direct) => Some(Instruction::LoadDirect {
-                            destination: result.expect("typed instructions have a result"),
-                            address,
-                            size,
-                            bits,
-                        }),
+                        (Opcode::Load, MemoryAccess::Direct | MemoryAccess::Fastmem) => {
+                            Some(Instruction::LoadDirect {
+                                destination: result.expect("typed instructions have a result"),
+                                address,
+                                size,
+                                bits,
+                            })
+                        }
                         (_, MemoryAccess::Callbacks) => {
                             let store = Instruction::StoreMemory {
                                 address,
@@ -627,7 +631,7 @@ impl Lowerer {
 
                             None
                         }
-                        (_, MemoryAccess::Direct) => {
+                        (_, MemoryAccess::Direct | MemoryAccess::Fastmem) => {
                             let mut value = self.register(function, b)?;
 
                             if swap {

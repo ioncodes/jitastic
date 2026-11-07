@@ -26,6 +26,13 @@ impl CodeArena {
         })
     }
 
+    pub fn contains(&self, address: *const u8) -> bool {
+        let start = self.mapping.executable.as_ptr() as usize;
+        let address = address as usize;
+
+        address >= start && address - start < self.used.get()
+    }
+
     pub fn allocate(&self, code: &[u8]) -> io::Result<*const u8> {
         if code.is_empty() {
             return Err(io::Error::new(
@@ -52,13 +59,13 @@ impl CodeArena {
     pub unsafe fn patch(&self, address: *const u8, bytes: &[u8]) -> io::Result<()> {
         let start = (address as usize)
             .checked_sub(self.mapping.executable.as_ptr() as usize)
-            .ok_or_else(|| io::Error::other("patch address is outside the code arena"))?;
+            .ok_or(io::ErrorKind::InvalidInput)?;
         let end = start
             .checked_add(bytes.len())
-            .ok_or_else(|| io::Error::other("patch exceeds allocated code"))?;
+            .ok_or(io::ErrorKind::InvalidInput)?;
 
         if end > self.used.get() {
-            return Err(io::Error::other("patch exceeds allocated code"));
+            return Err(io::ErrorKind::InvalidInput.into());
         }
 
         if bytes.is_empty() {

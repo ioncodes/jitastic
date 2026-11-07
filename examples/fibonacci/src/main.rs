@@ -74,7 +74,7 @@ fn main() {
     let mut compiler: Compiler<State> =
         Compiler::new(&guest, Config::default()).expect("cannot create the compiler");
     let block = compiler
-        .compile(builder.function())
+        .compile(builder.function(), &DataMemory::None)
         .expect("cannot compile fibonacci");
 
     let compile_duration = start.elapsed();
