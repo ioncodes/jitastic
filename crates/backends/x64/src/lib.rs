@@ -4,6 +4,8 @@ mod jit;
 mod link;
 mod lower;
 mod passes;
+mod patch;
+mod trampoline;
 
 #[cfg(feature = "disasm")]
 mod disasm;
@@ -13,6 +15,8 @@ pub use instruction::*;
 pub use jit::*;
 pub use link::RunResult;
 pub use lower::*;
+pub use patch::{FaultError, FaultResult, PatchError, PatchKind, PatchSite};
+pub use trampoline::{Trampoline, TrampolineInstance, collect_trampolines};
 
 #[cfg(feature = "disasm")]
 pub use disasm::*;

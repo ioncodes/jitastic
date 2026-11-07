@@ -11,7 +11,10 @@ use jit_mir::{
 use jit_rt::MemoryAccessCallbacks;
 
 use crate::link::{self, LinkedCode, Registers, Relocation};
-use crate::{BinaryOperation, CallingConvention, Comparison, ContextSlot, Instruction, Source};
+use crate::{
+    BinaryOperation, CallingConvention, Comparison, ContextSlot, Instruction, PatchKind, PatchSite,
+    Source,
+};
 
 pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 12] = [
     PhysicalRegister::integer(0),
@@ -91,6 +94,7 @@ struct Assembler<'a> {
     remaining: usize,
     linked: bool,
     edges: Vec<(usize, u64, Option<ContextSlot>)>,
+    patch_sites: Vec<PatchSite>,
 }
 
 pub fn assemble(
@@ -108,9 +112,8 @@ pub(crate) fn assemble_standalone(
     allocation: &Allocation,
     convention: CallingConvention,
     registers: &Registers,
-) -> Result<Vec<u8>, AssemblyError> {
-    let code = assemble_inner(function, allocation, convention, None, registers)?;
-    Ok(code.bytes)
+) -> Result<LinkedCode, AssemblyError> {
+    assemble_inner(function, allocation, convention, None, registers)
 }
 
 pub(crate) fn assemble_linked(
@@ -217,6 +220,7 @@ fn assemble_inner(
         remaining: function.instructions.len(),
         linked: linked.is_some(),
         edges: Vec::new(),
+        patch_sites: Vec::new(),
     };
 
     let budget_fixup = if linked.is_some() {
@@ -339,7 +343,11 @@ fn assemble_inner(
         fix_relative(&mut bytes, displacement, unresolved)?;
     }
 
-    Ok(LinkedCode { bytes, edges })
+    Ok(LinkedCode {
+        bytes,
+        edges,
+        patch_sites: assembler.patch_sites,
+    })
 }
 
 fn fix_relative(bytes: &mut [u8], displacement: usize, target: usize) -> Result<(), AssemblyError> {
@@ -373,6 +381,31 @@ impl Assembler<'_> {
         }
 
         self.code.reset();
+
+        Ok(())
+    }
+
+    fn insert_patch_point(
+        &mut self,
+        offset: usize,
+        size: u32,
+        address_register: PhysicalRegister,
+        kind: PatchKind,
+    ) -> Result<(), AssemblyError> {
+        self.flush()?;
+
+        for _ in (self.length - offset)..5 {
+            self.code.nop()?;
+        }
+        self.flush()?;
+
+        self.patch_sites.push(PatchSite {
+            offset,
+            continuation_offset: self.length,
+            size,
+            address_register,
+            kind,
+        });
 
         Ok(())
     }
@@ -697,6 +730,8 @@ impl Emitter<Instruction> for Assembler<'_> {
                 self.call_memory(size, convention, write)?;
             }
             Instruction::LoadDirect { size, .. } => {
+                self.flush()?;
+                let offset = self.length;
                 let address = GPR64[register(0)];
                 let destination = register(1);
 
@@ -715,8 +750,19 @@ impl Emitter<Instruction> for Assembler<'_> {
                         .mov(GPR64[destination], qword_ptr(memory + address))?,
                     _ => return Err(AssemblyError("invalid memory access size".into())),
                 }
+
+                self.insert_patch_point(
+                    offset,
+                    size,
+                    registers[0],
+                    PatchKind::Load {
+                        destination: registers[1],
+                    },
+                )?;
             }
             Instruction::StoreDirect { size, .. } => {
+                self.flush()?;
+                let offset = self.length;
                 let address = GPR64[register(0)];
                 let value = register(1);
 
@@ -727,6 +773,15 @@ impl Emitter<Instruction> for Assembler<'_> {
                     8 => self.code.mov(qword_ptr(memory + address), GPR64[value])?,
                     _ => return Err(AssemblyError("invalid memory access size".into())),
                 }
+
+                self.insert_patch_point(
+                    offset,
+                    size,
+                    registers[0],
+                    PatchKind::Store {
+                        source: registers[1],
+                    },
+                )?;
             }
             Instruction::ByteSwap { size, .. } => {
                 let destination = register(1);
@@ -782,6 +837,9 @@ impl Emitter<Instruction> for Assembler<'_> {
                     return Err(AssemblyError("unsupported memory comparison".into()));
                 }
 
+                self.flush()?;
+                let offset = self.length;
+
                 match size {
                     1 => self.code.cmp(byte_ptr(memory + address), 0)?,
                     2 => self.code.cmp(word_ptr(memory + address), 0)?,
@@ -790,6 +848,7 @@ impl Emitter<Instruction> for Assembler<'_> {
                     _ => return Err(AssemblyError("invalid memory comparison size".into())),
                 }
 
+                self.insert_patch_point(offset, size, registers[0], PatchKind::Compare)?;
                 self.jump(jump_code(condition), target, pc)?;
             }
             Instruction::Jump { target, pc } => {
