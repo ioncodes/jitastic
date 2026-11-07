@@ -6,7 +6,7 @@ use jit_mir::{PhysicalRegister, RegisterClass};
 use jit_rt::MemoryAccessCallbacks;
 
 use crate::emit::GPR64;
-use crate::{AssemblyError, PatchKind, PatchSite};
+use crate::{AssemblyError, CallingConvention, PatchKind, PatchSite};
 
 const SAVED_REGISTERS: [AsmRegister64; 10] = [rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, r15];
 const FLAGS_OFFSET: i32 = SAVED_REGISTERS.len() as i32 * 8;
@@ -34,19 +34,31 @@ impl Trampoline {
         endian: Endian,
         callbacks: &MemoryAccessCallbacks,
     ) -> Result<Vec<u8>, AssemblyError> {
+        let (context, address, size, value, shadow) = match CallingConvention::native() {
+            CallingConvention::Windows => (rcx, rdx, r8d, r9, 32),
+            CallingConvention::SystemV => (rdi, rsi, edx, rcx, 0),
+        };
         let mut code = CodeAssembler::new(64)?;
 
         emit_trampoline_prologue(&mut code)?;
 
-        code.mov(rdi, callbacks.user_context as u64)?;
-        load_register(&mut code, rsi, register_location(self.address_register)?)?;
-        code.mov(edx, self.size)?;
+        if shadow != 0 {
+            code.sub(rsp, shadow)?;
+        }
+
+        code.mov(context, callbacks.user_context as u64)?;
+        load_register(
+            &mut code,
+            address,
+            register_location(self.address_register)?,
+        )?;
+        code.mov(size, self.size)?;
 
         match self.kind {
             PatchKind::Store { source } => {
                 load_register(&mut code, rax, register_location(source)?)?;
                 convert_value_to_host_format(&mut code, self.size, endian)?;
-                code.mov(rcx, rax)?;
+                code.mov(value, rax)?;
                 code.mov(r11, callbacks.write as usize as u64)?;
                 code.call(r11)?;
             }

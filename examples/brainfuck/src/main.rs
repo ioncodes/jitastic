@@ -1,4 +1,5 @@
 mod frontend;
+mod os;
 
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -18,24 +19,10 @@ struct Tape {
 
 impl Tape {
     fn new() -> Self {
-        let mapping = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                TAPE_SIZE as usize,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-
-        let tape = Self {
-            low: mapping.cast(),
+        Self {
+            low: os::map(TAPE_SIZE as usize, HALF_TAPE_SIZE),
             high: [0; HALF_TAPE_SIZE],
-        };
-        unsafe { libc::mprotect(mapping, HALF_TAPE_SIZE, libc::PROT_READ | libc::PROT_WRITE) };
-
-        tape
+        }
     }
 
     fn read(&self, address: usize) -> u8 {
@@ -57,7 +44,7 @@ impl Tape {
 
 impl Drop for Tape {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.low.cast(), TAPE_SIZE as usize) };
+        unsafe { os::unmap(self.low, TAPE_SIZE as usize) };
     }
 }
 
@@ -71,35 +58,20 @@ thread_local! {
     static SIGNAL_POINTER: AtomicPtr<()> = const { AtomicPtr::new(ptr::null_mut()) };
 }
 
-unsafe extern "C" fn handle_sigsegv(
-    _signal: libc::c_int,
-    info: *mut libc::siginfo_t,
-    context: *mut libc::c_void,
-) {
-    let context = unsafe { &*context.cast::<libc::ucontext_t>() };
-    let instruction_address = context.uc_mcontext.gregs[libc::REG_RIP as usize] as *const u8;
-    let fault_address = unsafe { (*info).si_addr() }.cast::<u8>().cast_const();
+fn handle_fault(instruction_address: *const u8, fault_address: *const u8) -> bool {
+    let Ok(pointer) = SIGNAL_POINTER.try_with(|pointer| pointer.load(Ordering::Acquire)) else {
+        return false;
+    };
 
-    if let Ok(pointer) = SIGNAL_POINTER.try_with(|pointer| pointer.load(Ordering::Acquire)) {
-        if let Some(jit) = unsafe { pointer.cast::<Jit<'_, BrainfuckFrontend>>().as_ref() } {
-            match jit.handle_fault(instruction_address, fault_address) {
-                Ok(FaultResult::Handled) => return,
-                Ok(FaultResult::NotOurs) => {}
-                Err(_) => std::process::abort(),
-            }
-        }
+    let Some(jit) = (unsafe { pointer.cast::<Jit<'_, BrainfuckFrontend>>().as_ref() }) else {
+        return false;
+    };
+
+    match jit.handle_fault(instruction_address, fault_address) {
+        Ok(FaultResult::Handled) => true,
+        Ok(FaultResult::NotOurs) => false,
+        Err(_) => std::process::abort(),
     }
-
-    std::process::abort();
-}
-
-fn install_sigsegv_handler() {
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_flags = libc::SA_SIGINFO;
-    action.sa_sigaction = handle_sigsegv as *const () as usize;
-    unsafe { libc::sigemptyset(&mut action.sa_mask) };
-
-    unsafe { libc::sigaction(libc::SIGSEGV, &action, ptr::null_mut()) };
 }
 
 unsafe extern "C" fn read_tape(tape: *mut u8, address: u64, _size: u32) -> u64 {
@@ -139,10 +111,7 @@ fn main() {
         frontend,
         config,
         DataMemory::Fastmem(Fastmem {
-            direct: Direct {
-                base: tape.low,
-                size: TAPE_SIZE as usize,
-            },
+            direct: unsafe { Direct::from_raw_parts(tape.low, TAPE_SIZE as usize) },
             callbacks: MemoryAccessCallbacks {
                 user_context: ptr::from_mut(&mut *tape).cast(),
                 read: read_tape,
@@ -151,7 +120,7 @@ fn main() {
         }),
     )
     .expect("cannot create the JIT");
-    install_sigsegv_handler();
+    os::install_fault_handler();
     let mut context = Context::default();
     let started = Instant::now();
 

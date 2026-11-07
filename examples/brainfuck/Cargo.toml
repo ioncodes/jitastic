@@ -8,7 +8,17 @@ verify-ir = ["jit-gir/verify-ir", "x64/verify-ir"]
 dump = ["x64/disasm"]
 
 [dependencies]
-libc = "0.2.190"
 jit-gir = { path = "../../crates/jit-gir" }
 x64 = { path = "../../crates/backends/x64" }
 jit-rt = { path = "../../crates/jit-rt" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.190"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+] }

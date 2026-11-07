@@ -9,6 +9,7 @@ dependencies = [
  "jit-gir",
  "jit-rt",
  "libc",
+ "windows-sys",
  "x64",
 ]
 

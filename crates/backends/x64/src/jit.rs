@@ -3,6 +3,7 @@ use std::collections::hash_map::Entry;
 use std::fmt;
 use std::io;
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -137,12 +138,51 @@ impl Requirement {
     }
 }
 
+struct Patches {
+    sites: Vec<PatchSite>,
+    trampolines: Vec<TrampolineInstance>,
+}
+
+impl Patches {
+    fn apply(
+        &self,
+        entry: *const u8,
+        offset: usize,
+        arena: &CodeArena,
+    ) -> Result<FaultResult, FaultError> {
+        let Some(site) = self.sites.iter().find(|site| site.offset == offset) else {
+            return Err(FaultError::MissingPatchSite);
+        };
+
+        let trampoline = self
+            .trampolines
+            .iter()
+            .find(|instance| instance.trampoline == Trampoline::from(site))
+            .ok_or(FaultError::Patch(PatchError::MissingTrampoline))?;
+        let mut bytes = [0x90; 15];
+        let length = site.continuation_offset.saturating_sub(site.offset);
+
+        let address = unsafe { entry.add(site.offset) };
+        let relative = trampoline.address as i128 - (address as i128 + 5);
+        let relative = i32::try_from(relative)
+            .map_err(|_| FaultError::Patch(PatchError::TrampolineOutOfRange))?;
+
+        // hacky as fuck but sue me
+        bytes[0] = 0xe8;
+        bytes[1..5].copy_from_slice(&relative.to_le_bytes());
+
+        unsafe { arena.patch(address, &bytes[..length]) }
+            .map_err(|_| FaultError::Patch(PatchError::WriteFailed))?;
+
+        Ok(FaultResult::Handled)
+    }
+}
+
 struct LinkedBlock {
     entry: LinkedEntry,
     length: usize,
     required_memory: usize,
-    patch_sites: Vec<PatchSite>,
-    trampolines: Vec<TrampolineInstance>,
+    patches: Patches,
 }
 
 impl LinkedBlock {
@@ -151,26 +191,6 @@ impl LinkedBlock {
         let address = address as usize;
 
         address >= start && address - start < self.length
-    }
-
-    fn patch(&self, site: &PatchSite, arena: &CodeArena) -> Result<(), PatchError> {
-        let trampoline = self
-            .trampolines
-            .iter()
-            .find(|instance| instance.trampoline == Trampoline::from(site))
-            .ok_or(PatchError::MissingTrampoline)?;
-        let mut bytes = [0x90; 15];
-        let length = site.continuation_offset.saturating_sub(site.offset);
-
-        let address = unsafe { self.entry.add(site.offset) };
-        let relative = trampoline.address as i128 - (address as i128 + 5);
-        let relative = i32::try_from(relative).map_err(|_| PatchError::TrampolineOutOfRange)?;
-
-        // hacky as fuck but sue me
-        bytes[0] = 0xe8;
-        bytes[1..5].copy_from_slice(&relative.to_le_bytes());
-
-        unsafe { arena.patch(address, &bytes[..length]) }.map_err(|_| PatchError::WriteFailed)
     }
 }
 
@@ -243,15 +263,38 @@ pub struct Block<S> {
     entry: EntryPoint,
     length: usize,
     memory: Requirement,
-    patch_sites: Vec<PatchSite>,
-    trampolines: Vec<TrampolineInstance>,
-    _arena: Rc<CodeArena>,
+    patches: Patches,
+    fastmem: Option<Range<usize>>,
+    arena: Rc<CodeArena>,
     _state: PhantomData<fn(&mut S)>,
 }
 
 impl<S> Block<S> {
     pub fn code(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.entry as *const u8, self.length) }
+    }
+
+    pub fn handle_fault(
+        &self,
+        instruction_address: *const u8,
+        fault_address: *const u8,
+    ) -> Result<FaultResult, FaultError> {
+        let entry = self.entry as *const u8;
+        let offset = (instruction_address as usize).wrapping_sub(entry as usize);
+
+        if offset >= self.length {
+            return Ok(FaultResult::NotOurs);
+        }
+
+        let Some(memory) = &self.fastmem else {
+            return Err(FaultError::NotFastmem);
+        };
+
+        if !memory.contains(&(fault_address as usize)) {
+            return Err(FaultError::AddressOutsideFastmem);
+        }
+
+        self.patches.apply(entry, offset, &self.arena)
     }
 
     #[inline]
@@ -261,15 +304,17 @@ impl<S> Block<S> {
             (Requirement::Callbacks, DataMemory::Callbacks(callbacks)) => {
                 ptr::from_ref(callbacks).cast_mut().cast()
             }
-            (Requirement::Direct(length), DataMemory::Direct(memory)) => {
+            (
+                Requirement::Direct(length),
+                DataMemory::Direct(memory) | DataMemory::Fastmem(Fastmem { direct: memory, .. }),
+            ) => {
                 assert!(
-                    memory.size >= length,
+                    memory.size() >= length,
                     "direct guest memory must be at least {length} bytes"
                 );
 
-                memory.base
+                memory.base()
             }
-            (Requirement::Direct(_), DataMemory::Fastmem(memory)) => memory.direct.base,
             (requirement, _) => panic!("block expects {requirement:?} guest memory"),
         };
 
@@ -370,13 +415,24 @@ impl<S> Compiler<S> {
         let length = code.bytes.len();
         let (entry, trampolines) = self.allocate_block(code.bytes, &code.patch_sites, memory)?;
 
+        let fastmem = match (self.config.access, memory) {
+            (MemoryAccess::Fastmem, DataMemory::Fastmem(fastmem)) => {
+                let start = fastmem.direct.base() as usize;
+                Some(start..start + fastmem.direct.size())
+            }
+            _ => None,
+        };
+
         Ok(Block {
             entry: unsafe { std::mem::transmute::<*const u8, EntryPoint>(entry) },
             length,
             memory: self.memory_requirement(),
-            patch_sites: code.patch_sites,
-            trampolines,
-            _arena: Rc::clone(&self.arena),
+            patches: Patches {
+                sites: code.patch_sites,
+                trampolines,
+            },
+            fastmem,
+            arena: Rc::clone(&self.arena),
             _state: PhantomData,
         })
     }
@@ -479,8 +535,10 @@ impl<S> Compiler<S> {
             entry,
             length,
             required_memory: self.memory_requirement().length(),
-            patch_sites: code.patch_sites,
-            trampolines,
+            patches: Patches {
+                sites: code.patch_sites,
+                trampolines,
+            },
         })
     }
 }
@@ -591,14 +649,10 @@ impl<'a, F: Frontend> Jit<'a, F> {
         };
 
         let offset = address - block.entry as usize;
-        let Some(site) = block.patch_sites.iter().find(|site| site.offset == offset) else {
-            return Err(FaultError::MissingPatchSite);
-        };
 
         block
-            .patch(site, &self.compiler.arena)
-            .map_err(FaultError::Patch)?;
-        Ok(FaultResult::Handled)
+            .patches
+            .apply(block.entry, offset, &self.compiler.arena)
     }
 
     fn dispatch_entry(&self, key: u64) -> &DispatchEntry {
@@ -622,7 +676,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
             (
                 MemoryAccess::Direct | MemoryAccess::Fastmem,
                 DataMemory::Direct(memory) | DataMemory::Fastmem(Fastmem { direct: memory, .. }),
-            ) => (memory.base, memory.size),
+            ) => (memory.base(), memory.size()),
             (MemoryAccess::Callbacks, DataMemory::Callbacks(callbacks)) => {
                 (ptr::from_ref(*callbacks).cast_mut().cast(), 1)
             }
