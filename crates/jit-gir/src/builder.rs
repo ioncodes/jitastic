@@ -189,7 +189,10 @@ impl FunctionBuilder {
             SlotSet::empty()
         };
 
-        let written = self.dirty.difference(kept);
+        self.write_slots(self.dirty.difference(kept));
+    }
+
+    fn write_slots(&mut self, written: SlotSet) {
         self.dirty = self.dirty.difference(written);
 
         for slot in written.iter() {
@@ -202,6 +205,40 @@ impl FunctionBuilder {
                 slot.0.into(),
             );
         }
+    }
+
+    pub fn synchronize_state(&mut self) {
+        self.write_back(false);
+        self.cache.fill(None);
+        self.cached = None;
+        self.assumed.clear();
+    }
+
+    pub fn flush(&mut self, slots: SlotSet) {
+        self.flush_memory();
+        self.write_slots(self.dirty.intersection(slots));
+    }
+
+    pub fn bswap(&mut self, value: Value, size: u32) -> Value {
+        let ty = self.function.value_type(value);
+        assert!(
+            ty.is_int() && ty.is_valid_access_size(size),
+            "invalid byte swap width"
+        );
+
+        if let Some(constant) = self.const_value(value) {
+            let swapped = match size {
+                1 => constant & u8::MAX as u64,
+                2 => (constant as u16).swap_bytes() as u64,
+                4 => (constant as u32).swap_bytes() as u64,
+                8 => constant.swap_bytes(),
+                _ => unreachable!(),
+            };
+            return self.iconst(ty, swapped);
+        }
+
+        self.function
+            .push(Opcode::Bswap, ty, [value, Value::NONE], size)
     }
 
     pub fn binary(&mut self, opcode: Opcode, a: Value, b: Value) -> Value {
@@ -223,6 +260,43 @@ impl FunctionBuilder {
                 None => self.function.push(opcode, ty, [a, b], 0),
             },
         }
+    }
+
+    pub fn fcmp(&mut self, condition: crate::FloatCondition, a: Value, b: Value) -> Value {
+        let ty = self.function.value_type(a);
+        assert!(ty.is_float(), "unsupported floating point type");
+        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+        self.function
+            .push(Opcode::Fcmp, Type::Bool, [a, b], condition as u32)
+    }
+
+    pub fn multiply_add(&mut self, opcode: Opcode, a: Value, b: Value, addend: Value) -> Value {
+        assert!(opcode.is_multiply_add(), "expected multiply-add opcode");
+        let ty = self.function.value_type(a);
+        assert!(ty.is_float(), "unsupported floating point type");
+        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+        assert_eq!(ty, self.function.value_type(addend), "addend type mismatch");
+        self.function.push(opcode, ty, [a, b], addend.0)
+    }
+
+    pub fn float_unary(&mut self, opcode: Opcode, ty: Type, source: Value) -> Value {
+        let from = self.function.value_type(source);
+        assert!(
+            opcode.converts(from, ty),
+            "invalid floating point unary operation"
+        );
+        self.function.push(opcode, ty, [source, Value::NONE], 0)
+    }
+
+    pub fn float_binary(&mut self, opcode: Opcode, a: Value, b: Value) -> Value {
+        assert!(
+            opcode.is_float_binary(),
+            "expected floating point binary opcode"
+        );
+        let ty = self.function.value_type(a);
+        assert!(ty.is_float(), "unsupported floating point type");
+        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+        self.function.push(opcode, ty, [a, b], 0)
     }
 
     fn fold(&mut self, opcode: Opcode, ty: Type, a: Value, b: Value) -> Option<Value> {
@@ -522,7 +596,71 @@ impl FunctionBuilder {
         });
     }
 
+    pub fn load_host(&mut self, ty: Type, size: u32, address: Value) -> Value {
+        assert_eq!(
+            self.function.value_type(address),
+            Type::I64,
+            "expected host pointer"
+        );
+        assert!(
+            ty.is_int() && ty.is_valid_access_size(size),
+            "invalid host load width"
+        );
+        self.flush_memory();
+        self.cached = None;
+        self.function
+            .push(Opcode::LoadHost, ty, [address, Value::NONE], size)
+    }
+
+    pub fn store_host(&mut self, size: u32, address: Value, value: Value) {
+        let ty = self.function.value_type(value);
+        assert_eq!(
+            self.function.value_type(address),
+            Type::I64,
+            "expected host pointer"
+        );
+        assert!(
+            ty.is_int() && ty.is_valid_access_size(size),
+            "invalid host store width"
+        );
+        self.flush_memory();
+        self.cached = None;
+        self.function
+            .push(Opcode::StoreHost, Type::Void, [address, value], size);
+    }
+
     pub fn call(&mut self, function: HostFunctionId, arguments: &[Value]) -> Option<Value> {
+        self.emit_call(function, arguments, None)
+    }
+
+    pub fn call_if(&mut self, condition: Value, function: HostFunctionId, arguments: &[Value]) {
+        assert_eq!(
+            self.function.value_type(condition),
+            Type::Bool,
+            "expected boolean condition"
+        );
+        assert_eq!(
+            self.host
+                .get(function)
+                .expect("invalid host function")
+                .return_type,
+            Type::Void,
+            "conditional calls cannot return a value"
+        );
+
+        if self.const_value(condition) == Some(0) {
+            return;
+        }
+
+        self.emit_call(function, arguments, Some(condition));
+    }
+
+    fn emit_call(
+        &mut self,
+        function: HostFunctionId,
+        arguments: &[Value],
+        condition: Option<Value>,
+    ) -> Option<Value> {
         let host_function = self.host.get(function).expect("invalid host function");
 
         assert_eq!(
@@ -563,9 +701,16 @@ impl FunctionBuilder {
             arguments: start..end,
         });
 
-        let value = self
-            .function
-            .push(Opcode::Call, return_type, [Value::NONE; 2], index);
+        let value = self.function.push(
+            if condition.is_some() {
+                Opcode::CallIf
+            } else {
+                Opcode::Call
+            },
+            return_type,
+            [condition.unwrap_or(Value::NONE), Value::NONE],
+            index,
+        );
 
         if effects.writes_state {
             self.cache.fill(None);

@@ -55,10 +55,17 @@ impl<'a> Direct<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PageTable {
+    pub base: *const usize,
+    pub shift: u32,
+}
+
 #[derive(Debug)]
 pub struct Fastmem<'a> {
     pub direct: Direct<'a>,
     pub callbacks: MemoryAccessCallbacks,
+    pub page_table: Option<PageTable>,
 }
 
 #[derive(Debug)]

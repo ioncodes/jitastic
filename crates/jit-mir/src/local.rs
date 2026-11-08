@@ -554,12 +554,14 @@ impl LocalAllocator {
                 if let Operand::Reuse { register, input } = self.operands[range.start + offset] {
                     let source = self.operands[range.start + input];
                     let assigned = self.assignments[input].unwrap();
+                    let occupied = self.physicals[assigned].output;
+                    let live = self.physicals[assigned].owner.is_some();
 
-                    let position = if self.physicals[assigned].output {
-                        if source.fixed_register().is_some() {
-                            return Err(self.error("reuse conflicts with another fixed definition"));
-                        }
+                    if occupied && source.fixed_register().is_some() {
+                        return Err(self.error("reuse conflicts with another fixed definition"));
+                    }
 
+                    let position = if occupied || (live && source.fixed_register().is_none()) {
                         let replacement = self.choose(
                             function.registers[register.index()],
                             true,

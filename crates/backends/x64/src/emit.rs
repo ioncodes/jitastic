@@ -14,11 +14,18 @@ use crate::link::{
     self, DISPATCH_SLOTS, DispatchEntry, LinkEnvironment, LinkedCode, RETURN_SLOTS, Registers,
     Relocation, ReturnRing, RunContext,
 };
+use crate::stub::direct_access;
 use crate::{
     BinaryOperation, CallingConvention, Comparison, Instruction, PatchKind, PatchSite, Source,
 };
 
-pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 12] = [
+pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 18] = [
+    PhysicalRegister::float(0),
+    PhysicalRegister::float(1),
+    PhysicalRegister::float(2),
+    PhysicalRegister::float(3),
+    PhysicalRegister::float(4),
+    PhysicalRegister::float(5),
     PhysicalRegister::integer(0),
     PhysicalRegister::integer(1),
     PhysicalRegister::integer(2),
@@ -52,11 +59,16 @@ impl From<IcedError> for AssemblyError {
     }
 }
 
-const GPR8: [AsmRegister8; 16] = [
+pub(crate) const XMM: [AsmRegisterXmm; 16] = [
+    xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14,
+    xmm15,
+];
+
+pub(crate) const GPR8: [AsmRegister8; 16] = [
     al, cl, dl, bl, spl, bpl, sil, dil, r8b, r9b, r10b, r11b, r12b, r13b, r14b, r15b,
 ];
 
-const GPR16: [AsmRegister16; 16] = [
+pub(crate) const GPR16: [AsmRegister16; 16] = [
     ax, cx, dx, bx, sp, bp, si, di, r8w, r9w, r10w, r11w, r12w, r13w, r14w, r15w,
 ];
 
@@ -144,12 +156,6 @@ fn assemble_inner(
 ) -> Result<LinkedCode, AssemblyError> {
     let linked = environment.is_some();
     let spill_slots = allocation.spill_slots();
-
-    if spill_slots.contains(&RegisterClass::Float) {
-        return Err(AssemblyError(
-            "floating-point spill slots are not supported yet".into(),
-        ));
-    }
 
     let mut used: RegisterSet = [registers.context, registers.memory]
         .into_iter()
@@ -378,7 +384,8 @@ impl Assembler<'_, '_> {
         for register in &self.registers.allocatable {
             let number = usize::from(register.number());
 
-            if number != target && scratches.len() < 2 {
+            if register.class() == RegisterClass::Integer && number != target && scratches.len() < 2
+            {
                 scratches.push(GPR64[number]);
             }
         }
@@ -453,6 +460,9 @@ impl Assembler<'_, '_> {
                 code.shr(r11, shift)?;
             }
 
+            code.mov(first, address)?;
+            code.shr(first, link::KEY_MIX_SHIFT)?;
+            code.xor(r11, first)?;
             code.and(r11d, DISPATCH_SLOTS as i32 - 1)?;
             code.shl(r11, 4)?;
             code.add(r11, qword_ptr(run + dispatch))?;
@@ -674,6 +684,227 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
         let memory = self.memory();
 
         match *instruction {
+            Instruction::Divide { signed, bits, .. } => match (signed, bits) {
+                (true, 32) => {
+                    self.code.cdq()?;
+                    self.code.idiv(ecx)?;
+                }
+                (true, 64) => {
+                    self.code.cqo()?;
+                    self.code.idiv(rcx)?;
+                }
+                (false, 32) => {
+                    self.code.xor(edx, edx)?;
+                    self.code.div(ecx)?;
+                }
+                (false, 64) => {
+                    self.code.xor(edx, edx)?;
+                    self.code.div(rcx)?;
+                }
+                _ => return Err(AssemblyError("unsupported division width".into())),
+            },
+            Instruction::FloatMultiplyAdd { bits, subtract, .. } => {
+                let destination = XMM[register(3)];
+                let right = XMM[register(1)];
+                let addend = XMM[register(2)];
+
+                match (subtract, bits) {
+                    (false, 32) => self.code.vfmadd213ss(destination, right, addend)?,
+                    (false, 64) => self.code.vfmadd213sd(destination, right, addend)?,
+                    (true, 32) => self.code.vfmsub213ss(destination, right, addend)?,
+                    (true, 64) => self.code.vfmsub213sd(destination, right, addend)?,
+                    _ => return Err(AssemblyError("unsupported fma width".into())),
+                }
+            }
+            Instruction::FloatCompare {
+                condition, bits, ..
+            } => {
+                let left = XMM[register(0)];
+                let right = XMM[register(1)];
+                let destination = register(2);
+
+                match bits {
+                    32 => self.code.ucomiss(left, right)?,
+                    64 => self.code.ucomisd(left, right)?,
+                    _ => {
+                        return Err(AssemblyError(
+                            "unsupported floating point comparison width".into(),
+                        ));
+                    }
+                }
+
+                match condition {
+                    jit_gir::FloatCondition::Eq => self.code.sete(GPR8[destination])?,
+                    jit_gir::FloatCondition::Ne => self.code.setne(GPR8[destination])?,
+                    jit_gir::FloatCondition::Lt => self.code.setb(GPR8[destination])?,
+                    jit_gir::FloatCondition::Le => self.code.setbe(GPR8[destination])?,
+                    jit_gir::FloatCondition::Gt => self.code.seta(GPR8[destination])?,
+                    jit_gir::FloatCondition::Ge => self.code.setae(GPR8[destination])?,
+                    jit_gir::FloatCondition::Ordered => self.code.setnp(GPR8[destination])?,
+                    jit_gir::FloatCondition::Unordered => self.code.setp(GPR8[destination])?,
+                }
+
+                match condition {
+                    jit_gir::FloatCondition::Eq
+                    | jit_gir::FloatCondition::Lt
+                    | jit_gir::FloatCondition::Le => {
+                        self.code.setnp(r11b)?;
+                        self.code.and(GPR8[destination], r11b)?;
+                    }
+                    jit_gir::FloatCondition::Ne => {
+                        self.code.setp(r11b)?;
+                        self.code.or(GPR8[destination], r11b)?;
+                    }
+                    _ => {}
+                }
+
+                self.code.movzx(GPR32[destination], GPR8[destination])?;
+            }
+            Instruction::FloatUnary {
+                operation,
+                from,
+                to,
+                ..
+            } => {
+                let source = register(0);
+                let destination = register(1);
+                match (operation, from, to) {
+                    (jit_gir::Opcode::Bitcast, jit_gir::Type::I32, jit_gir::Type::F32) => {
+                        self.code.movd(XMM[destination], GPR32[source])?
+                    }
+                    (jit_gir::Opcode::Bitcast, jit_gir::Type::F32, jit_gir::Type::I32) => {
+                        self.code.movd(GPR32[destination], XMM[source])?
+                    }
+                    (jit_gir::Opcode::Bitcast, jit_gir::Type::I64, jit_gir::Type::F64) => {
+                        self.code.movq(XMM[destination], GPR64[source])?
+                    }
+                    (jit_gir::Opcode::Bitcast, jit_gir::Type::F64, jit_gir::Type::I64) => {
+                        self.code.movq(GPR64[destination], XMM[source])?
+                    }
+                    (jit_gir::Opcode::Fconvert, jit_gir::Type::F32, jit_gir::Type::F64) => {
+                        self.code.cvtss2sd(XMM[destination], XMM[source])?
+                    }
+                    (jit_gir::Opcode::Fconvert, jit_gir::Type::F64, jit_gir::Type::F32) => {
+                        self.code.cvtsd2ss(XMM[destination], XMM[source])?
+                    }
+                    (jit_gir::Opcode::FfromSint, jit_gir::Type::I32, jit_gir::Type::F32) => {
+                        self.code.cvtsi2ss(XMM[destination], GPR32[source])?;
+                    }
+                    (jit_gir::Opcode::FfromSint, jit_gir::Type::I32, jit_gir::Type::F64) => {
+                        self.code.cvtsi2sd(XMM[destination], GPR32[source])?;
+                    }
+                    (
+                        jit_gir::Opcode::FtoSintSat,
+                        jit_gir::Type::F32 | jit_gir::Type::F64,
+                        jit_gir::Type::I32,
+                    ) => {
+                        let mut code = CodeAssembler::new(64)?;
+                        let mut nan = code.create_label();
+                        let mut overflow = code.create_label();
+                        let mut maximum = code.create_label();
+                        let mut done = code.create_label();
+
+                        if from == jit_gir::Type::F32 {
+                            code.cvttss2si(GPR64[destination], XMM[source])?;
+                            code.ucomiss(XMM[source], XMM[source])?;
+                        } else {
+                            code.cvttsd2si(GPR64[destination], XMM[source])?;
+                            code.ucomisd(XMM[source], XMM[source])?;
+                        }
+
+                        code.jp(nan)?;
+                        code.cmp(GPR64[destination], i32::MAX)?;
+                        code.jg(maximum)?;
+                        code.cmp(GPR64[destination], i32::MIN)?;
+                        code.jl(overflow)?;
+                        code.mov(GPR32[destination], GPR32[destination])?;
+                        code.jmp(done)?;
+                        code.set_label(&mut overflow)?;
+
+                        if from == jit_gir::Type::F32 {
+                            code.movd(r11d, XMM[source])?;
+                            code.test(r11d, r11d)?;
+                        } else {
+                            code.movq(r11, XMM[source])?;
+                            code.test(r11, r11)?;
+                        }
+
+                        code.jns(maximum)?;
+                        code.mov(GPR32[destination], i32::MIN as u32)?;
+                        code.jmp(done)?;
+                        code.set_label(&mut maximum)?;
+                        code.mov(GPR32[destination], i32::MAX as u32)?;
+                        code.jmp(done)?;
+                        code.set_label(&mut nan)?;
+                        code.xor(GPR32[destination], GPR32[destination])?;
+                        code.set_label(&mut done)?;
+                        code.nop()?;
+                        self.append(&mut code)?;
+                    }
+                    (jit_gir::Opcode::Fsqrt, jit_gir::Type::F32, jit_gir::Type::F32) => {
+                        self.code.sqrtss(XMM[destination], XMM[source])?
+                    }
+                    (jit_gir::Opcode::Fsqrt, jit_gir::Type::F64, jit_gir::Type::F64) => {
+                        self.code.sqrtsd(XMM[destination], XMM[source])?
+                    }
+                    _ => {
+                        return Err(AssemblyError(
+                            "unsupported floating point unary operation".into(),
+                        ));
+                    }
+                }
+            }
+            Instruction::FloatBinary {
+                operation, bits, ..
+            } => {
+                let destination = XMM[register(2)];
+                let right = XMM[register(1)];
+                match (operation, bits) {
+                    (jit_gir::Opcode::Fadd, 32) => self.code.addss(destination, right)?,
+                    (jit_gir::Opcode::Fadd, 64) => self.code.addsd(destination, right)?,
+                    (jit_gir::Opcode::Fsub, 32) => self.code.subss(destination, right)?,
+                    (jit_gir::Opcode::Fsub, 64) => self.code.subsd(destination, right)?,
+                    (jit_gir::Opcode::Fmul, 32) => self.code.mulss(destination, right)?,
+                    (jit_gir::Opcode::Fmul, 64) => self.code.mulsd(destination, right)?,
+                    (jit_gir::Opcode::Fdiv, 32) => self.code.divss(destination, right)?,
+                    (jit_gir::Opcode::Fdiv, 64) => self.code.divsd(destination, right)?,
+                    _ => return Err(AssemblyError("unsupported floating point operation".into())),
+                }
+            }
+            Instruction::LoadContext { bits, offset, .. }
+                if registers[0].class() == RegisterClass::Float =>
+            {
+                match bits {
+                    32 => self
+                        .code
+                        .movss(XMM[register(0)], dword_ptr(context + offset))?,
+                    64 => self
+                        .code
+                        .movsd_2(XMM[register(0)], qword_ptr(context + offset))?,
+                    _ => {
+                        return Err(AssemblyError(
+                            "unsupported floating point load width".into(),
+                        ));
+                    }
+                }
+            }
+            Instruction::StoreContext { bits, offset, .. }
+                if registers[0].class() == RegisterClass::Float =>
+            {
+                match bits {
+                    32 => self
+                        .code
+                        .movss(dword_ptr(context + offset), XMM[register(0)])?,
+                    64 => self
+                        .code
+                        .movsd_2(qword_ptr(context + offset), XMM[register(0)])?,
+                    _ => {
+                        return Err(AssemblyError(
+                            "unsupported floating point store width".into(),
+                        ));
+                    }
+                }
+            }
             Instruction::Constant { bits, value, .. } => {
                 if !matches!(bits, 32 | 64) {
                     return Err(AssemblyError("unsupported constant width".into()));
@@ -824,6 +1055,35 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
 
                 self.code.movzx(GPR32[destination], GPR8[destination])?;
             }
+            Instruction::Select { condition, .. }
+                if registers
+                    .last()
+                    .is_some_and(|register| register.class() == RegisterClass::Float) =>
+            {
+                self.compare(&condition, registers)?;
+                let mut code = CodeAssembler::new(64)?;
+                let mut done = code.create_label();
+
+                match condition.condition.inverted() {
+                    Condition::Eq => code.je(done)?,
+                    Condition::Ne => code.jne(done)?,
+                    Condition::Ult => code.jb(done)?,
+                    Condition::Ule => code.jbe(done)?,
+                    Condition::Ugt => code.ja(done)?,
+                    Condition::Uge => code.jae(done)?,
+                    Condition::Slt => code.jl(done)?,
+                    Condition::Sle => code.jle(done)?,
+                    Condition::Sgt => code.jg(done)?,
+                    Condition::Sge => code.jge(done)?,
+                }
+
+                let on_true = XMM[register(registers.len() - 3)];
+                let destination = XMM[register(registers.len() - 1)];
+                code.movaps(destination, on_true)?;
+                code.set_label(&mut done)?;
+                code.nop()?;
+                self.append(&mut code)?;
+            }
             Instruction::Select {
                 bits, condition, ..
             } => {
@@ -870,62 +1130,56 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
             Instruction::LoadDirect { size, .. } => {
                 self.flush()?;
                 let offset = self.length;
-                let address = GPR64[register(0)];
-                let destination = register(1);
+                let kind = PatchKind::Load {
+                    destination: registers[1],
+                };
 
-                match size {
-                    1 => self
-                        .code
-                        .movzx(GPR32[destination], byte_ptr(memory + address))?,
-                    2 => self
-                        .code
-                        .movzx(GPR32[destination], word_ptr(memory + address))?,
-                    4 => self
-                        .code
-                        .mov(GPR32[destination], dword_ptr(memory + address))?,
-                    8 => self
-                        .code
-                        .mov(GPR64[destination], qword_ptr(memory + address))?,
-                    _ => return Err(AssemblyError("invalid memory access size".into())),
-                }
-
-                self.insert_patch_point(
-                    offset,
-                    size,
-                    registers[0],
-                    PatchKind::Load {
-                        destination: registers[1],
-                    },
-                )?;
+                direct_access(&mut self.code, memory, size, registers[0], kind)?;
+                self.insert_patch_point(offset, size, registers[0], kind)?;
             }
             Instruction::StoreDirect { size, .. } => {
                 self.flush()?;
                 let offset = self.length;
+                let kind = PatchKind::Store {
+                    source: registers[1],
+                };
+
+                direct_access(&mut self.code, memory, size, registers[0], kind)?;
+                self.insert_patch_point(offset, size, registers[0], kind)?;
+            }
+            Instruction::LoadHost { size, .. } => {
+                let address = GPR64[register(0)];
+                let destination = register(1);
+
+                match size {
+                    1 => self.code.movzx(GPR32[destination], byte_ptr(address))?,
+                    2 => self.code.movzx(GPR32[destination], word_ptr(address))?,
+                    4 => self.code.mov(GPR32[destination], dword_ptr(address))?,
+                    8 => self.code.mov(GPR64[destination], qword_ptr(address))?,
+                    _ => return Err(AssemblyError("invalid memory access size".into())),
+                }
+            }
+            Instruction::StoreHost { size, .. } => {
                 let address = GPR64[register(0)];
                 let value = register(1);
 
                 match size {
-                    1 => self.code.mov(byte_ptr(memory + address), GPR8[value])?,
-                    2 => self.code.mov(word_ptr(memory + address), GPR16[value])?,
-                    4 => self.code.mov(dword_ptr(memory + address), GPR32[value])?,
-                    8 => self.code.mov(qword_ptr(memory + address), GPR64[value])?,
+                    1 => self.code.mov(byte_ptr(address), GPR8[value])?,
+                    2 => self.code.mov(word_ptr(address), GPR16[value])?,
+                    4 => self.code.mov(dword_ptr(address), GPR32[value])?,
+                    8 => self.code.mov(qword_ptr(address), GPR64[value])?,
                     _ => return Err(AssemblyError("invalid memory access size".into())),
                 }
-
-                self.insert_patch_point(
-                    offset,
-                    size,
-                    registers[0],
-                    PatchKind::Store {
-                        source: registers[1],
-                    },
-                )?;
             }
             Instruction::ByteSwap { size, .. } => {
                 let destination = register(1);
 
                 match size {
-                    2 => self.code.rol(GPR16[destination], 8i32)?,
+                    1 => self.code.movzx(GPR32[destination], GPR8[destination])?,
+                    2 => {
+                        self.code.rol(GPR16[destination], 8i32)?;
+                        self.code.movzx(GPR32[destination], GPR16[destination])?;
+                    }
                     4 => self.code.bswap(GPR32[destination])?,
                     8 => self.code.bswap(GPR64[destination])?,
                     _ => return Err(AssemblyError("invalid byte swap size".into())),
@@ -959,6 +1213,8 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 });
             }
             Instruction::Call {
+                condition,
+                ref arguments,
                 address,
                 return_bits,
                 convention,
@@ -971,7 +1227,20 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 }
 
                 self.constant(11, address as u64)?;
-                self.code.call(r11)?;
+
+                if condition.is_some() {
+                    let condition = GPR32[register(arguments.len())];
+                    let mut code = CodeAssembler::new(64)?;
+                    let mut done = code.create_label();
+                    code.test(condition, condition)?;
+                    code.jz(done)?;
+                    code.call(r11)?;
+                    code.set_label(&mut done)?;
+                    code.nop()?;
+                    self.append(&mut code)?;
+                } else {
+                    self.code.call(r11)?;
+                }
 
                 if return_bits == 32 {
                     self.code.mov(eax, eax)?;
@@ -991,23 +1260,19 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 target,
                 ..
             } => {
-                let address = GPR64[register(0)];
-
                 if !matches!(condition, Condition::Eq | Condition::Ne) {
                     return Err(AssemblyError("unsupported memory comparison".into()));
                 }
 
                 self.flush()?;
                 let offset = self.length;
-
-                match size {
-                    1 => self.code.cmp(byte_ptr(memory + address), 0)?,
-                    2 => self.code.cmp(word_ptr(memory + address), 0)?,
-                    4 => self.code.cmp(dword_ptr(memory + address), 0)?,
-                    8 => self.code.cmp(qword_ptr(memory + address), 0)?,
-                    _ => return Err(AssemblyError("invalid memory comparison size".into())),
-                }
-
+                direct_access(
+                    &mut self.code,
+                    memory,
+                    size,
+                    registers[0],
+                    PatchKind::Compare,
+                )?;
                 self.insert_patch_point(offset, size, registers[0], PatchKind::Compare)?;
                 self.jump(jump_code(condition), target)?;
             }
@@ -1038,28 +1303,44 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
         from: PhysicalRegister,
         to: PhysicalRegister,
     ) -> Result<(), AssemblyError> {
+        if from.class() != to.class() {
+            return Err(AssemblyError("register move class mismatch".into()));
+        }
+
+        let class = from.class();
         let from = self.register(from)?;
         let to = self.register(to)?;
 
-        self.code.mov(GPR64[to], GPR64[from])?;
+        match class {
+            RegisterClass::Integer => self.code.mov(GPR64[to], GPR64[from])?,
+            RegisterClass::Float => self.code.movaps(XMM[to], XMM[from])?,
+        }
 
         Ok(())
     }
 
     fn emit_spill(&mut self, from: PhysicalRegister, slot: SpillSlot) -> Result<(), AssemblyError> {
+        let class = from.class();
         let from = self.register(from)?;
         let offset = self.spill_offset(slot)?;
 
-        self.code.mov(qword_ptr(rsp + offset), GPR64[from])?;
+        match class {
+            RegisterClass::Integer => self.code.mov(qword_ptr(rsp + offset), GPR64[from])?,
+            RegisterClass::Float => self.code.movsd_2(qword_ptr(rsp + offset), XMM[from])?,
+        }
 
         Ok(())
     }
 
     fn emit_reload(&mut self, slot: SpillSlot, to: PhysicalRegister) -> Result<(), AssemblyError> {
+        let class = to.class();
         let to = self.register(to)?;
         let offset = self.spill_offset(slot)?;
 
-        self.code.mov(GPR64[to], qword_ptr(rsp + offset))?;
+        match class {
+            RegisterClass::Integer => self.code.mov(GPR64[to], qword_ptr(rsp + offset))?,
+            RegisterClass::Float => self.code.movsd_2(XMM[to], qword_ptr(rsp + offset))?,
+        }
 
         Ok(())
     }

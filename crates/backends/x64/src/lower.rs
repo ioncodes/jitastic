@@ -10,6 +10,30 @@ use crate::{
     BinaryOperation, CallingConvention, Comparison, ContextSlot, Instruction, PinnedField, Source,
 };
 
+extern "C" fn multiply_add_single<const SUBTRACT: bool>(left: u32, right: u32, addend: u32) -> u32 {
+    let left = f32::from_bits(left);
+    let right = f32::from_bits(right);
+    let addend = f32::from_bits(addend);
+    let addend = if SUBTRACT && !addend.is_nan() {
+        -addend
+    } else {
+        addend
+    };
+    left.mul_add(right, addend).to_bits()
+}
+
+extern "C" fn multiply_add_double<const SUBTRACT: bool>(left: u64, right: u64, addend: u64) -> u64 {
+    let left = f64::from_bits(left);
+    let right = f64::from_bits(right);
+    let addend = f64::from_bits(addend);
+    let addend = if SUBTRACT && !addend.is_nan() {
+        -addend
+    } else {
+        addend
+    };
+    left.mul_add(right, addend).to_bits()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LowerError {
     pub instruction: usize,
@@ -381,8 +405,8 @@ impl Lowerer {
 
     fn bits(&self, ty: Type) -> Result<u32, LowerError> {
         match ty {
-            Type::Bool | Type::I32 => Ok(32),
-            Type::I64 => Ok(64),
+            Type::Bool | Type::I32 | Type::F32 => Ok(32),
+            Type::I64 | Type::F64 => Ok(64),
             _ => Err(self.error(format!("unsupported type {ty}"))),
         }
     }
@@ -418,7 +442,12 @@ impl Lowerer {
 
             let result = if instruction.has_result() && !deferred {
                 self.bits(instruction.ty)?;
-                Some(self.new_register())
+                let class = if instruction.ty.is_float() {
+                    RegisterClass::Float
+                } else {
+                    RegisterClass::Integer
+                };
+                Some(self.function.new_register(class))
             } else {
                 None
             };
@@ -488,6 +517,148 @@ impl Lowerer {
                         }
                     }
                 }
+                Opcode::Udiv | Opcode::Sdiv => {
+                    if !matches!(instruction.ty, Type::I32 | Type::I64)
+                        || self.value_type(function, a)? != instruction.ty
+                        || self.value_type(function, b)? != instruction.ty
+                    {
+                        return Err(self.error("division type mismatch"));
+                    }
+
+                    Some(Instruction::Divide {
+                        destination: result.expect("typed instructions have a result"),
+                        dividend: self.register(function, a)?,
+                        divisor: self.register(function, b)?,
+                        signed: instruction.opcode == Opcode::Sdiv,
+                        bits: instruction.ty.bits(),
+                    })
+                }
+                Opcode::Fcmp => {
+                    let ty = self.value_type(function, a)?;
+
+                    if instruction.ty != Type::Bool
+                        || !ty.is_float()
+                        || self.value_type(function, b)? != ty
+                    {
+                        return Err(self.error("floating point comparison type mismatch"));
+                    }
+
+                    let condition = jit_gir::FloatCondition::try_from(instruction.imm)
+                        .map_err(|_| self.error("invalid floating point condition"))?;
+                    Some(Instruction::FloatCompare {
+                        condition,
+                        destination: result.expect("typed instructions have a result"),
+                        left: self.register(function, a)?,
+                        right: self.register(function, b)?,
+                        bits: self.bits(ty)?,
+                    })
+                }
+                Opcode::Fma | Opcode::Fms => {
+                    let addend = Value(instruction.imm);
+
+                    if !instruction.ty.is_float()
+                        || self.value_type(function, a)? != instruction.ty
+                        || self.value_type(function, b)? != instruction.ty
+                        || self.value_type(function, addend)? != instruction.ty
+                    {
+                        return Err(self.error("fma type mismatch"));
+                    }
+
+                    if !std::is_x86_feature_detected!("fma") {
+                        let integer = if instruction.ty == Type::F32 {
+                            Type::I32
+                        } else {
+                            Type::I64
+                        };
+                        let mut arguments = Vec::with_capacity(3);
+
+                        for value in [a, b, addend] {
+                            let source = self.register(function, value)?;
+                            let destination = self.new_register();
+                            self.function.instructions.push(Instruction::FloatUnary {
+                                operation: Opcode::Bitcast,
+                                destination,
+                                source,
+                                from: instruction.ty,
+                                to: integer,
+                            });
+                            arguments.push(destination);
+                        }
+
+                        let address = match (instruction.ty, instruction.opcode) {
+                            (Type::F32, Opcode::Fma) => {
+                                multiply_add_single::<false> as *const () as usize
+                            }
+                            (Type::F32, _) => multiply_add_single::<true> as *const () as usize,
+                            (Type::F64, Opcode::Fma) => {
+                                multiply_add_double::<false> as *const () as usize
+                            }
+                            _ => multiply_add_double::<true> as *const () as usize,
+                        };
+                        let returned = self.new_register();
+                        self.function.instructions.push(Instruction::Call {
+                            condition: None,
+                            name: "multiply_add",
+                            address,
+                            arguments,
+                            destination: Some(returned),
+                            return_bits: integer.bits(),
+                            convention: self.convention,
+                        });
+                        Some(Instruction::FloatUnary {
+                            operation: Opcode::Bitcast,
+                            destination: result.expect("typed instructions have a result"),
+                            source: returned,
+                            from: integer,
+                            to: instruction.ty,
+                        })
+                    } else {
+                        Some(Instruction::FloatMultiplyAdd {
+                            subtract: instruction.opcode == Opcode::Fms,
+                            destination: result.expect("typed instructions have a result"),
+                            left: self.register(function, a)?,
+                            right: self.register(function, b)?,
+                            addend: self.register(function, addend)?,
+                            bits: instruction.ty.bits(),
+                        })
+                    }
+                }
+                Opcode::Bitcast
+                | Opcode::Fconvert
+                | Opcode::Fsqrt
+                | Opcode::FfromSint
+                | Opcode::FtoSintSat => {
+                    let from = self.value_type(function, a)?;
+                    let to = instruction.ty;
+
+                    if !instruction.opcode.converts(from, to) {
+                        return Err(self.error("floating point unary type mismatch"));
+                    }
+
+                    Some(Instruction::FloatUnary {
+                        operation: instruction.opcode,
+                        destination: result.expect("typed instructions have a result"),
+                        source: self.register(function, a)?,
+                        from,
+                        to,
+                    })
+                }
+                Opcode::Fadd | Opcode::Fsub | Opcode::Fmul | Opcode::Fdiv => {
+                    if !instruction.ty.is_float()
+                        || self.value_type(function, a)? != instruction.ty
+                        || self.value_type(function, b)? != instruction.ty
+                    {
+                        return Err(self.error("floating point operand type mismatch"));
+                    }
+
+                    Some(Instruction::FloatBinary {
+                        operation: instruction.opcode,
+                        destination: result.expect("typed instructions have a result"),
+                        left: self.register(function, a)?,
+                        right: self.register(function, b)?,
+                        bits: instruction.ty.bits(),
+                    })
+                }
                 Opcode::Iadd
                 | Opcode::Isub
                 | Opcode::Imul
@@ -501,7 +672,10 @@ impl Lowerer {
                     let left_type = self.value_type(function, a)?;
                     let right_type = self.value_type(function, b)?;
 
-                    if left_type != instruction.ty || right_type != instruction.ty {
+                    if !instruction.ty.is_int_or_bool()
+                        || left_type != instruction.ty
+                        || right_type != instruction.ty
+                    {
                         return Err(self.error("binary operand type mismatch"));
                     }
 
@@ -541,10 +715,22 @@ impl Lowerer {
                         right,
                     })
                 }
-                Opcode::Bnot => {
-                    if instruction.ty == Type::Bool
+                Opcode::Bswap => {
+                    if !matches!(instruction.ty, Type::I32 | Type::I64)
                         || self.value_type(function, a)? != instruction.ty
+                        || !instruction.ty.is_valid_access_size(instruction.imm)
                     {
+                        return Err(self.error("unsupported byte swap width"));
+                    }
+
+                    Some(Instruction::ByteSwap {
+                        destination: result.expect("typed instructions have a result"),
+                        source: self.register(function, a)?,
+                        size: instruction.imm,
+                    })
+                }
+                Opcode::Bnot => {
+                    if !instruction.ty.is_int() || self.value_type(function, a)? != instruction.ty {
                         return Err(self.error("bnot lowering requires an integer operand"));
                     }
 
@@ -608,7 +794,10 @@ impl Lowerer {
                     let left_type = self.value_type(function, a)?;
                     let right_type = self.value_type(function, b)?;
 
-                    if instruction.ty != Type::Bool || left_type != right_type {
+                    if instruction.ty != Type::Bool
+                        || !left_type.is_int_or_bool()
+                        || left_type != right_type
+                    {
                         return Err(self.error("comparison type mismatch"));
                     }
 
@@ -644,6 +833,39 @@ impl Lowerer {
                         on_true: self.register(function, a)?,
                         on_false: self.register(function, b)?,
                     })
+                }
+                Opcode::LoadHost | Opcode::StoreHost => {
+                    let load = instruction.opcode == Opcode::LoadHost;
+                    let ty = if load {
+                        instruction.ty
+                    } else {
+                        self.value_type(function, b)?
+                    };
+
+                    if self.value_type(function, a)? != Type::I64
+                        || !matches!(ty, Type::I32 | Type::I64)
+                        || !ty.is_valid_access_size(instruction.imm)
+                    {
+                        return Err(self.error("invalid host memory access"));
+                    }
+
+                    let address = self.register(function, a)?;
+                    let size = instruction.imm;
+
+                    if load {
+                        Some(Instruction::LoadHost {
+                            destination: result.expect("typed instructions have a result"),
+                            address,
+                            size,
+                            bits: ty.bits(),
+                        })
+                    } else {
+                        Some(Instruction::StoreHost {
+                            address,
+                            value: self.register(function, b)?,
+                            size,
+                        })
+                    }
                 }
                 Opcode::Load | Opcode::Store => {
                     let Some(memory) = guest.memory else {
@@ -741,7 +963,7 @@ impl Lowerer {
                         }
                     }
                 }
-                Opcode::Call => {
+                Opcode::Call | Opcode::CallIf => {
                     let Some(call) = function.calls.get(instruction.imm as usize) else {
                         return Err(self.error("call index out of range"));
                     };
@@ -788,7 +1010,18 @@ impl Lowerer {
                             destination: context,
                         });
 
+                    let condition = if instruction.opcode == Opcode::CallIf {
+                        if self.value_type(function, a)? != Type::Bool
+                            || instruction.ty != Type::Void
+                        {
+                            return Err(self.error("invalid conditional call"));
+                        }
+                        Some(self.register(function, a)?)
+                    } else {
+                        None
+                    };
                     let call = Instruction::Call {
+                        condition,
                         name: target.name,
                         address: target.address,
                         arguments: registers,

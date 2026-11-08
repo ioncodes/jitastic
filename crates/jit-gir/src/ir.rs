@@ -8,11 +8,25 @@ use crate::{HostFunctionId, HostFunctions, InstructionId, Slot, Type, Value};
 #[repr(u16)]
 pub enum Opcode {
     Iconst,
+    Bitcast,
+    Fconvert,
+    Fsqrt,
+    FfromSint,
+    FtoSintSat,
+    Fadd,
+    Fsub,
+    Fmul,
+    Fdiv,
+    Fcmp,
+    Fma,
+    Fms,
     GetState,
     SetState,
     Iadd,
     Isub,
     Imul,
+    Udiv,
+    Sdiv,
     Band,
     Bor,
     Bxor,
@@ -21,6 +35,7 @@ pub enum Opcode {
     Ashr,
     Rotr,
     Bnot,
+    Bswap,
     Zext,
     Sext,
     Trunc,
@@ -28,8 +43,11 @@ pub enum Opcode {
     Icmp,
     Select,
     Load,
+    LoadHost,
     Store,
+    StoreHost,
     Call,
+    CallIf,
     ExitIf,
     Exit,
     JumpIf,
@@ -43,11 +61,25 @@ impl Opcode {
     pub const fn name(self) -> &'static str {
         match self {
             Opcode::Iconst => "iconst",
+            Opcode::Bitcast => "bitcast",
+            Opcode::Fconvert => "fconvert",
+            Opcode::Fsqrt => "fsqrt",
+            Opcode::FfromSint => "ffrom_sint",
+            Opcode::FtoSintSat => "fto_sint_sat",
+            Opcode::Fadd => "fadd",
+            Opcode::Fsub => "fsub",
+            Opcode::Fmul => "fmul",
+            Opcode::Fdiv => "fdiv",
+            Opcode::Fcmp => "fcmp",
+            Opcode::Fma => "fma",
+            Opcode::Fms => "fms",
             Opcode::GetState => "get_state",
             Opcode::SetState => "set_state",
             Opcode::Iadd => "iadd",
             Opcode::Isub => "isub",
             Opcode::Imul => "imul",
+            Opcode::Udiv => "udiv",
+            Opcode::Sdiv => "sdiv",
             Opcode::Band => "band",
             Opcode::Bor => "bor",
             Opcode::Bxor => "bxor",
@@ -56,6 +88,7 @@ impl Opcode {
             Opcode::Ashr => "ashr",
             Opcode::Rotr => "rotr",
             Opcode::Bnot => "bnot",
+            Opcode::Bswap => "bswap",
             Opcode::Zext => "zext",
             Opcode::Sext => "sext",
             Opcode::Trunc => "trunc",
@@ -63,8 +96,11 @@ impl Opcode {
             Opcode::Icmp => "icmp",
             Opcode::Select => "select",
             Opcode::Load => "load",
+            Opcode::LoadHost => "load_host",
             Opcode::Store => "store",
+            Opcode::StoreHost => "store_host",
             Opcode::Call => "call",
+            Opcode::CallIf => "call_if",
             Opcode::ExitIf => "exit_if",
             Opcode::Exit => "exit",
             Opcode::JumpIf => "jump_if",
@@ -77,11 +113,16 @@ impl Opcode {
 
     pub const fn is_pure(self) -> bool {
         self.is_binary()
+            || self.is_float_binary()
+            || self.is_float_unary()
+            || self.is_multiply_add()
             || matches!(
                 self,
-                Opcode::Iconst
+                Opcode::Fcmp
+                    | Opcode::Iconst
                     | Opcode::GetState
                     | Opcode::Bnot
+                    | Opcode::Bswap
                     | Opcode::Zext
                     | Opcode::Sext
                     | Opcode::Trunc
@@ -91,10 +132,62 @@ impl Opcode {
             )
     }
 
+    pub const fn is_float_binary(self) -> bool {
+        matches!(
+            self,
+            Opcode::Fadd | Opcode::Fsub | Opcode::Fmul | Opcode::Fdiv
+        )
+    }
+
+    pub const fn is_float_unary(self) -> bool {
+        matches!(
+            self,
+            Opcode::Bitcast
+                | Opcode::Fconvert
+                | Opcode::Fsqrt
+                | Opcode::FfromSint
+                | Opcode::FtoSintSat
+        )
+    }
+
+    pub const fn is_multiply_add(self) -> bool {
+        matches!(self, Opcode::Fma | Opcode::Fms)
+    }
+
+    pub const fn is_call(self) -> bool {
+        matches!(self, Opcode::Call | Opcode::CallIf)
+    }
+
+    pub const fn imm_is_value(self) -> bool {
+        matches!(self, Opcode::Select | Opcode::Fma | Opcode::Fms)
+    }
+
+    pub const fn converts(self, from: Type, to: Type) -> bool {
+        match self {
+            Opcode::Bitcast => matches!(
+                (from, to),
+                (Type::I32, Type::F32)
+                    | (Type::F32, Type::I32)
+                    | (Type::I64, Type::F64)
+                    | (Type::F64, Type::I64)
+            ),
+            Opcode::Fconvert => {
+                matches!((from, to), (Type::F32, Type::F64) | (Type::F64, Type::F32))
+            }
+            Opcode::FfromSint => matches!((from, to), (Type::I32, Type::F32 | Type::F64)),
+            Opcode::FtoSintSat => matches!((from, to), (Type::F32 | Type::F64, Type::I32)),
+            Opcode::Fsqrt => matches!((from, to), (Type::F32, Type::F32) | (Type::F64, Type::F64)),
+            _ => false,
+        }
+    }
+
     pub const fn is_binary(self) -> bool {
         self.is_bitwise()
             || self.is_shift()
-            || matches!(self, Opcode::Iadd | Opcode::Isub | Opcode::Imul)
+            || matches!(
+                self,
+                Opcode::Iadd | Opcode::Isub | Opcode::Imul | Opcode::Udiv | Opcode::Sdiv
+            )
     }
 
     pub const fn is_bitwise(self) -> bool {
@@ -130,20 +223,37 @@ impl Opcode {
             | Opcode::Exit
             | Opcode::Jump
             | Opcode::PushReturn => 0,
-            Opcode::SetState
+            Opcode::Bitcast
+            | Opcode::Fconvert
+            | Opcode::Fsqrt
+            | Opcode::FfromSint
+            | Opcode::FtoSintSat
+            | Opcode::SetState
             | Opcode::Bnot
+            | Opcode::Bswap
             | Opcode::Zext
             | Opcode::Sext
             | Opcode::Trunc
             | Opcode::Clz
             | Opcode::Load
+            | Opcode::LoadHost
+            | Opcode::CallIf
             | Opcode::ExitIf
             | Opcode::JumpIf
             | Opcode::JumpIndirect
             | Opcode::JumpReturn => 1,
-            Opcode::Iadd
+            Opcode::Fcmp
+            | Opcode::Fma
+            | Opcode::Fms
+            | Opcode::Fadd
+            | Opcode::Fsub
+            | Opcode::Fmul
+            | Opcode::Fdiv
+            | Opcode::Iadd
             | Opcode::Isub
             | Opcode::Imul
+            | Opcode::Udiv
+            | Opcode::Sdiv
             | Opcode::Band
             | Opcode::Bor
             | Opcode::Bxor
@@ -153,7 +263,8 @@ impl Opcode {
             | Opcode::Rotr
             | Opcode::Icmp
             | Opcode::Select
-            | Opcode::Store => 2,
+            | Opcode::Store
+            | Opcode::StoreHost => 2,
         }
     }
 
@@ -164,6 +275,16 @@ impl Opcode {
             Opcode::Iadd => x.wrapping_add(y),
             Opcode::Isub => x.wrapping_sub(y),
             Opcode::Imul => x.wrapping_mul(y),
+            Opcode::Udiv => x.checked_div(y)?,
+            Opcode::Sdiv => {
+                let quotient = sign_extend(x, bits).checked_div(sign_extend(y, bits))?;
+
+                if sign_extend(quotient as u64, bits) != quotient {
+                    return None;
+                }
+
+                quotient as u64
+            }
             Opcode::Band => x & y,
             Opcode::Bor => x | y,
             Opcode::Bxor => x ^ y,
@@ -178,6 +299,59 @@ impl Opcode {
 }
 
 impl fmt::Display for Opcode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum FloatCondition {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Ordered,
+    Unordered,
+}
+
+impl FloatCondition {
+    const ALL: [FloatCondition; 8] = [
+        FloatCondition::Eq,
+        FloatCondition::Ne,
+        FloatCondition::Lt,
+        FloatCondition::Le,
+        FloatCondition::Gt,
+        FloatCondition::Ge,
+        FloatCondition::Ordered,
+        FloatCondition::Unordered,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            FloatCondition::Eq => "eq",
+            FloatCondition::Ne => "ne",
+            FloatCondition::Lt => "lt",
+            FloatCondition::Le => "le",
+            FloatCondition::Gt => "gt",
+            FloatCondition::Ge => "ge",
+            FloatCondition::Ordered => "ordered",
+            FloatCondition::Unordered => "unordered",
+        }
+    }
+}
+
+impl TryFrom<u32> for FloatCondition {
+    type Error = u32;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::ALL.get(value as usize).copied().ok_or(value)
+    }
+}
+
+impl fmt::Display for FloatCondition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(self.name())
     }
@@ -327,9 +501,9 @@ impl Instruction {
     }
 
     pub fn operands<'a>(&'a self, function: &'a Function) -> impl Iterator<Item = Value> + 'a {
-        let condition = (self.opcode == Opcode::Select).then(|| self.select_cond());
+        let third = self.opcode.imm_is_value().then_some(Value(self.imm));
 
-        let call_arguments = if self.opcode == Opcode::Call {
+        let call_arguments = if self.opcode.is_call() {
             let call = &function.calls[self.imm as usize];
             function
                 .call_args(call)
@@ -341,7 +515,7 @@ impl Instruction {
         let args = self.args[..self.opcode.num_args()].iter().copied();
         let call_arguments = call_arguments.iter().copied();
 
-        args.chain(condition).chain(call_arguments)
+        args.chain(third).chain(call_arguments)
     }
 }
 
@@ -457,9 +631,9 @@ impl Function {
         let bits = ty.bits();
         let (ca, cb) = (self.const_value(a), self.const_value(b));
 
-        if let (Some(x), Some(y)) = (ca, cb) {
-            let result = opcode.eval(x, y, bits).expect("expected binary opcode");
-
+        if let (Some(x), Some(y)) = (ca, cb)
+            && let Some(result) = opcode.eval(x, y, bits)
+        {
             return Simplified::Const(result);
         }
 
@@ -552,9 +726,15 @@ impl Function {
             Opcode::Iconst => write!(out, " {imm}"),
             Opcode::GetState => write!(out, " slot{imm}"),
             Opcode::SetState => write!(out, " slot{imm}, {a}"),
-            Opcode::Iadd
+            Opcode::Fadd
+            | Opcode::Fsub
+            | Opcode::Fmul
+            | Opcode::Fdiv
+            | Opcode::Iadd
             | Opcode::Isub
             | Opcode::Imul
+            | Opcode::Udiv
+            | Opcode::Sdiv
             | Opcode::Band
             | Opcode::Bor
             | Opcode::Bxor
@@ -562,7 +742,12 @@ impl Function {
             | Opcode::Lshr
             | Opcode::Ashr
             | Opcode::Rotr => write!(out, " {a}, {b}"),
-            Opcode::Bnot
+            Opcode::Bitcast
+            | Opcode::Fconvert
+            | Opcode::Fsqrt
+            | Opcode::FfromSint
+            | Opcode::FtoSintSat
+            | Opcode::Bnot
             | Opcode::Zext
             | Opcode::Sext
             | Opcode::Trunc
@@ -576,10 +761,19 @@ impl Function {
                 Ok(condition) => write!(out, " {condition}, {a}, {b}"),
                 Err(value) => write!(out, " <invalid condition {value}>, {a}, {b}"),
             },
+            Opcode::Fcmp => match FloatCondition::try_from(imm) {
+                Ok(condition) => write!(out, " {condition}, {a}, {b}"),
+                Err(value) => write!(out, " <invalid condition {value}>, {a}, {b}"),
+            },
+            Opcode::Bswap => write!(out, " .{imm} {a}"),
+            Opcode::Fma | Opcode::Fms => write!(out, " {a}, {b}, {}", Value(imm)),
             Opcode::Select => write!(out, " {}, {a}, {b}", instruction.select_cond()),
-            Opcode::Load => write!(out, ".{imm} [{a}]"),
-            Opcode::Store => write!(out, ".{imm} [{a}], {b}"),
-            Opcode::Call => {
+            Opcode::Load | Opcode::LoadHost => write!(out, ".{imm} [{a}]"),
+            Opcode::Store | Opcode::StoreHost => write!(out, ".{imm} [{a}], {b}"),
+            Opcode::Call | Opcode::CallIf => {
+                if instruction.opcode == Opcode::CallIf {
+                    write!(out, " {a},")?;
+                }
                 let Some(call) = self.calls.get(imm as usize) else {
                     return write!(out, " <invalid call {imm}>");
                 };

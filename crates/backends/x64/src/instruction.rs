@@ -152,6 +152,42 @@ pub struct PinnedField {
 
 #[derive(Clone, Debug)]
 pub enum Instruction {
+    Divide {
+        destination: VirtualRegister,
+        dividend: VirtualRegister,
+        divisor: VirtualRegister,
+        signed: bool,
+        bits: u32,
+    },
+    FloatCompare {
+        condition: jit_gir::FloatCondition,
+        destination: VirtualRegister,
+        left: VirtualRegister,
+        right: VirtualRegister,
+        bits: u32,
+    },
+    FloatMultiplyAdd {
+        subtract: bool,
+        destination: VirtualRegister,
+        left: VirtualRegister,
+        right: VirtualRegister,
+        addend: VirtualRegister,
+        bits: u32,
+    },
+    FloatUnary {
+        operation: jit_gir::Opcode,
+        destination: VirtualRegister,
+        source: VirtualRegister,
+        from: jit_gir::Type,
+        to: jit_gir::Type,
+    },
+    FloatBinary {
+        operation: jit_gir::Opcode,
+        destination: VirtualRegister,
+        left: VirtualRegister,
+        right: VirtualRegister,
+        bits: u32,
+    },
     Constant {
         destination: VirtualRegister,
         bits: u32,
@@ -226,6 +262,17 @@ pub enum Instruction {
         value: VirtualRegister,
         size: u32,
     },
+    LoadHost {
+        destination: VirtualRegister,
+        address: VirtualRegister,
+        size: u32,
+        bits: u32,
+    },
+    StoreHost {
+        address: VirtualRegister,
+        value: VirtualRegister,
+        size: u32,
+    },
     ByteSwap {
         destination: VirtualRegister,
         source: VirtualRegister,
@@ -247,6 +294,7 @@ pub enum Instruction {
         bits: u32,
     },
     Call {
+        condition: Option<VirtualRegister>,
         name: &'static str,
         address: usize,
         arguments: Vec<VirtualRegister>,
@@ -288,6 +336,71 @@ pub enum Instruction {
 impl MachineInstruction for Instruction {
     fn operands(&self, mut visit: impl FnMut(Operand)) {
         match *self {
+            Self::Divide {
+                destination,
+                dividend,
+                divisor,
+                ..
+            } => {
+                visit(Operand::FixedUse {
+                    register: dividend,
+                    physical: PhysicalRegister::integer(0),
+                });
+                visit(Operand::FixedUse {
+                    register: divisor,
+                    physical: PhysicalRegister::integer(1),
+                });
+                visit(Operand::FixedDefinition {
+                    register: destination,
+                    physical: PhysicalRegister::integer(0),
+                });
+            }
+            Self::FloatCompare {
+                destination,
+                left,
+                right,
+                ..
+            } => {
+                visit(Operand::Use(left));
+                visit(Operand::Use(right));
+                visit(Operand::Definition(destination));
+            }
+            Self::FloatMultiplyAdd {
+                destination,
+                left,
+                right,
+                addend,
+                ..
+            } => {
+                visit(Operand::Use(left));
+                visit(Operand::Use(right));
+                visit(Operand::Use(addend));
+                visit(Operand::Reuse {
+                    register: destination,
+                    input: 0,
+                });
+            }
+            Self::FloatUnary {
+                source,
+                destination,
+                ..
+            } => {
+                visit(Operand::Use(source));
+                visit(Operand::Definition(destination));
+            }
+            Self::FloatBinary {
+                destination,
+                left,
+                right,
+                ..
+            } => {
+                visit(Operand::Use(left));
+                visit(Operand::Use(right));
+                visit(Operand::Reuse {
+                    register: destination,
+                    input: 0,
+                });
+            }
             Self::Constant { destination, .. }
             | Self::ContextAddress { destination }
             | Self::LoadContext { destination, .. }
@@ -376,11 +489,16 @@ impl MachineInstruction for Instruction {
                 destination,
                 address,
                 ..
+            }
+            | Self::LoadHost {
+                destination,
+                address,
+                ..
             } => {
                 visit(Operand::Use(address));
                 visit(Operand::Definition(destination));
             }
-            Self::StoreDirect { address, value, .. } => {
+            Self::StoreDirect { address, value, .. } | Self::StoreHost { address, value, .. } => {
                 visit(Operand::Use(address));
                 visit(Operand::Use(value));
             }
@@ -411,6 +529,7 @@ impl MachineInstruction for Instruction {
                 });
             }
             Self::Call {
+                condition,
                 ref arguments,
                 destination,
                 convention,
@@ -424,6 +543,10 @@ impl MachineInstruction for Instruction {
                             .expect("too many register arguments"),
                     });
                 }
+                if let Some(condition) = condition {
+                    visit(Operand::Use(condition));
+                }
+
                 if let Some(register) = destination {
                     visit(Operand::FixedDefinition {
                         register,
@@ -448,6 +571,7 @@ impl MachineInstruction for Instruction {
             Self::Call { convention, .. }
             | Self::LoadMemory { convention, .. }
             | Self::StoreMemory { convention, .. } => convention.clobbers(),
+            Self::Divide { .. } => [PhysicalRegister::integer(2)].into_iter().collect(),
             _ => RegisterSet::empty(),
         }
     }
@@ -465,6 +589,50 @@ fn register_name(register: PhysicalRegister) -> &'static str {
 impl fmt::Display for Instruction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Divide {
+                destination,
+                dividend,
+                divisor,
+                signed,
+                bits,
+            } => write!(
+                f,
+                "{destination}:rax = {}div{bits} {dividend}:rax, {divisor}:rcx",
+                if *signed { "s" } else { "u" }
+            ),
+            Self::FloatCompare {
+                condition,
+                destination,
+                left,
+                right,
+                bits,
+            } => write!(f, "{destination} = fcmp{bits}.{condition} {left}, {right}"),
+            Self::FloatMultiplyAdd {
+                destination,
+                left,
+                right,
+                addend,
+                bits,
+                subtract,
+            } => write!(
+                f,
+                "{destination} = {}{bits} {left}, {right}, {addend}",
+                if *subtract { "fms" } else { "fma" }
+            ),
+            Self::FloatUnary {
+                operation,
+                destination,
+                source,
+                from,
+                to,
+            } => write!(f, "{destination} = {operation}.{from}.{to} {source}"),
+            Self::FloatBinary {
+                operation,
+                destination,
+                left,
+                right,
+                bits,
+            } => write!(f, "{destination} = {operation}{bits} {left}, {right}"),
             Self::Constant {
                 destination,
                 bits,
@@ -571,6 +739,20 @@ impl fmt::Display for Instruction {
                 value,
                 size,
             } => write!(f, "store [memory + {address}], {value}, size {size}"),
+            Self::LoadHost {
+                destination,
+                address,
+                size,
+                bits,
+            } => write!(
+                f,
+                "{destination} = load_host{bits} [{address}], size {size}"
+            ),
+            Self::StoreHost {
+                address,
+                value,
+                size,
+            } => write!(f, "store_host [{address}], {value}, size {size}"),
             Self::ByteSwap {
                 destination,
                 source,
@@ -592,6 +774,7 @@ impl fmt::Display for Instruction {
                 bits,
             } => write!(f, "{destination} = clz{bits} {source}"),
             Self::Call {
+                condition,
                 name,
                 arguments,
                 destination,
@@ -602,7 +785,13 @@ impl fmt::Display for Instruction {
                     write!(f, "{destination}:rax = ")?;
                 }
 
-                write!(f, "call @{name}(")?;
+                if let Some(condition) = condition {
+                    write!(f, "call_if {condition} ")?;
+                } else {
+                    f.write_str("call ")?;
+                }
+
+                write!(f, "@{name}(")?;
 
                 for (index, argument) in arguments.iter().enumerate() {
                     if index != 0 {

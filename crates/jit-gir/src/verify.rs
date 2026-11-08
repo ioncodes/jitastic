@@ -1,8 +1,6 @@
 use std::fmt;
 
-use crate::{
-    Condition, Function, Guest, GuestLayout, HostFunctions, Instruction, Opcode, SlotSet, Type,
-};
+use crate::{Condition, Function, Guest, GuestLayout, Instruction, Opcode, SlotSet, Type};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyError {
@@ -30,7 +28,6 @@ macro_rules! bail {
 
 pub fn verify(function: &Function, guest: &Guest) -> Result<(), VerifyError> {
     let layout = &guest.layout;
-    let host = &guest.host_functions;
 
     check_limits(function, layout).map_err(|message| VerifyError {
         instruction: 0,
@@ -94,7 +91,7 @@ fn check_instruction(
         bail!("{opcode} has an unexpected operand");
     }
 
-    let call_site = if opcode == Opcode::Call {
+    let call_site = if opcode.is_call() {
         let Some(call) = function.calls.get(instruction.imm as usize) else {
             bail!("call index out of range");
         };
@@ -165,6 +162,8 @@ fn check_instruction(
         Opcode::Iadd
         | Opcode::Isub
         | Opcode::Imul
+        | Opcode::Udiv
+        | Opcode::Sdiv
         | Opcode::Band
         | Opcode::Bor
         | Opcode::Bxor
@@ -180,6 +179,46 @@ fn check_instruction(
 
             if !valid_type || ty(0) != instruction.ty || ty(1) != instruction.ty {
                 bail!("{opcode} type mismatch");
+            }
+        }
+        Opcode::Fcmp => {
+            if crate::FloatCondition::try_from(instruction.imm).is_err()
+                || instruction.ty != Type::Bool
+                || !ty(0).is_float()
+                || ty(0) != ty(1)
+            {
+                bail!("fcmp type or condition mismatch");
+            }
+        }
+        Opcode::Fma | Opcode::Fms => {
+            if !instruction.ty.is_float()
+                || ty(0) != instruction.ty
+                || ty(1) != instruction.ty
+                || function.value_type(crate::Value(instruction.imm)) != instruction.ty
+            {
+                bail!("fma type mismatch");
+            }
+        }
+        Opcode::Bitcast
+        | Opcode::Fconvert
+        | Opcode::Fsqrt
+        | Opcode::FfromSint
+        | Opcode::FtoSintSat => {
+            if !opcode.converts(ty(0), instruction.ty) {
+                bail!("{opcode} type mismatch");
+            }
+        }
+        Opcode::Fadd | Opcode::Fsub | Opcode::Fmul | Opcode::Fdiv => {
+            if !instruction.ty.is_float() || ty(0) != instruction.ty || ty(1) != instruction.ty {
+                bail!("{opcode} type mismatch");
+            }
+        }
+        Opcode::Bswap => {
+            if !instruction.ty.is_int()
+                || ty(0) != instruction.ty
+                || !instruction.ty.is_valid_access_size(instruction.imm)
+            {
+                bail!("invalid byte swap width");
             }
         }
         Opcode::Bnot => {
@@ -221,8 +260,8 @@ fn check_instruction(
                 bail!("select type mismatch");
             }
         }
-        Opcode::Load | Opcode::Store => {
-            let value_type = if opcode == Opcode::Load {
+        Opcode::Load | Opcode::Store | Opcode::LoadHost | Opcode::StoreHost => {
+            let value_type = if matches!(opcode, Opcode::Load | Opcode::LoadHost) {
                 instruction.ty
             } else {
                 ty(1)
@@ -230,7 +269,8 @@ fn check_instruction(
 
             if !ty(0).is_int()
                 || !value_type.is_int()
-                || (opcode == Opcode::Store && instruction.ty != Type::Void)
+                || (matches!(opcode, Opcode::Store | Opcode::StoreHost)
+                    && instruction.ty != Type::Void)
             {
                 bail!("{opcode} type mismatch");
             }
@@ -239,7 +279,10 @@ fn check_instruction(
                 bail!("{opcode} of {} bytes into {value_type}", instruction.imm);
             }
         }
-        Opcode::Call => {
+        Opcode::Call | Opcode::CallIf => {
+            if opcode == Opcode::CallIf && (ty(0) != Type::Bool || instruction.ty != Type::Void) {
+                bail!("conditional call requires a boolean condition and no result");
+            }
             let (host_function, arguments) = call_site.expect("call site was checked above");
 
             if arguments.len() != host_function.parameters.len() {

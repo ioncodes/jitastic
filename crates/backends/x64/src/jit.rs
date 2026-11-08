@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
 use std::marker::PhantomData;
@@ -16,15 +16,15 @@ use jit_mir::{Allocation, AllocationError, LocalAllocator, MachineFunction};
 use jit_rt::{CodeArena, DataMemory, Fastmem, MemoryAccess};
 
 use crate::emit::{assemble_linked, assemble_standalone};
+use crate::fault::{FaultPolicy, FaultState, Patches};
 use crate::link::{
     self, DISPATCH_SLOTS, DispatchEntry, DispatchTable, EntryCell, LinkEnvironment, LinkTable,
     LinkedEntry, Patch, Registers, ReturnRing, RunContext, RunEntry, SiteCells,
 };
-use crate::patch::{FaultError, PatchError};
+use crate::patch::{FaultError, FaultStatistics};
 use crate::{
     AssemblyError, CallingConvention, ContextSlot, EntryPoint, FaultResult, Instruction,
-    LowerError, Lowerer, PatchSite, PinnedField, Trampoline, TrampolineInstance,
-    collect_trampolines,
+    LowerError, Lowerer, PatchSite, PinnedField, TrampolineInstance, collect_trampolines,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -37,6 +37,7 @@ pub struct Config {
     pub optimizations: Optimizations,
     pub pinned: SlotSet,
     pub dispatch_shift: u32,
+    pub fault_patch_threshold: u32,
 }
 
 impl Default for Config {
@@ -50,6 +51,7 @@ impl Default for Config {
             optimizations: Optimizations::default(),
             pinned: SlotSet::empty(),
             dispatch_shift: 0,
+            fault_patch_threshold: 0,
         }
     }
 }
@@ -135,46 +137,6 @@ impl Requirement {
             Self::Callbacks => 1,
             Self::Direct(length) => length,
         }
-    }
-}
-
-struct Patches {
-    sites: Vec<PatchSite>,
-    trampolines: Vec<TrampolineInstance>,
-}
-
-impl Patches {
-    fn apply(
-        &self,
-        entry: *const u8,
-        offset: usize,
-        arena: &CodeArena,
-    ) -> Result<FaultResult, FaultError> {
-        let Some(site) = self.sites.iter().find(|site| site.offset == offset) else {
-            return Err(FaultError::MissingPatchSite);
-        };
-
-        let trampoline = self
-            .trampolines
-            .iter()
-            .find(|instance| instance.trampoline == Trampoline::from(site))
-            .ok_or(FaultError::Patch(PatchError::MissingTrampoline))?;
-        let mut bytes = [0x90; 15];
-        let length = site.continuation_offset.saturating_sub(site.offset);
-
-        let address = unsafe { entry.add(site.offset) };
-        let relative = trampoline.address as i128 - (address as i128 + 5);
-        let relative = i32::try_from(relative)
-            .map_err(|_| FaultError::Patch(PatchError::TrampolineOutOfRange))?;
-
-        // hacky as fuck but sue me
-        bytes[0] = 0xe8;
-        bytes[1..5].copy_from_slice(&relative.to_le_bytes());
-
-        unsafe { arena.patch(address, &bytes[..length]) }
-            .map_err(|_| FaultError::Patch(PatchError::WriteFailed))?;
-
-        Ok(FaultResult::Handled)
     }
 }
 
@@ -264,6 +226,8 @@ pub struct Block<S> {
     length: usize,
     memory: Requirement,
     patches: Patches,
+    faults: FaultState,
+    policy: FaultPolicy,
     fastmem: Option<Range<usize>>,
     arena: Rc<CodeArena>,
     _state: PhantomData<fn(&mut S)>,
@@ -294,7 +258,8 @@ impl<S> Block<S> {
             return Err(FaultError::AddressOutsideFastmem);
         }
 
-        self.patches.apply(entry, offset, &self.arena)
+        self.faults
+            .handle_site(&self.patches, entry, offset, &self.arena, self.policy)
     }
 
     #[inline]
@@ -427,9 +392,13 @@ impl<S> Compiler<S> {
             entry: unsafe { std::mem::transmute::<*const u8, EntryPoint>(entry) },
             length,
             memory: self.memory_requirement(),
-            patches: Patches {
-                sites: code.patch_sites,
-                trampolines,
+            patches: Patches::new(code.patch_sites, trampolines),
+            faults: FaultState::default(),
+            policy: FaultPolicy {
+                threshold: self.config.fault_patch_threshold,
+                page_table: None,
+                scratch: None,
+                memory: self.registers.memory,
             },
             fastmem,
             arena: Rc::clone(&self.arena),
@@ -535,10 +504,7 @@ impl<S> Compiler<S> {
             entry,
             length,
             required_memory: self.memory_requirement().length(),
-            patches: Patches {
-                sites: code.patch_sites,
-                trampolines,
-            },
+            patches: Patches::new(code.patch_sites, trampolines),
         })
     }
 }
@@ -560,6 +526,8 @@ pub struct Jit<'a, F: Frontend> {
     compiler: Compiler<F::State>,
     registers: Registers,
     lookup: HashMap<u64, LinkedBlock>,
+    entries: BTreeMap<usize, u64>,
+    faults: FaultState,
     pages: HashMap<u64, Vec<u64>>,
     block_pages: HashMap<u64, Vec<u64>>,
     empty: NonNull<EntryCell>,
@@ -599,6 +567,8 @@ impl<'a, F: Frontend> Jit<'a, F> {
             compiler,
             registers,
             lookup: HashMap::new(),
+            entries: BTreeMap::new(),
+            faults: FaultState::default(),
             pages: HashMap::new(),
             block_pages: HashMap::new(),
             empty,
@@ -639,26 +609,54 @@ impl<'a, F: Frontend> Jit<'a, F> {
         }
 
         let address = instruction_address as usize;
-        // TODO: do something less stupid here
-        let Some(block) = self
-            .lookup
-            .values()
-            .find(|block| block.contains(instruction_address))
-        else {
-            return Err(FaultError::MissingBlock);
+        let arena = &self.compiler.arena;
+        let block = self
+            .entries
+            .range(..=address)
+            .next_back()
+            .and_then(|(_, key)| self.lookup.get(key))
+            .filter(|block| block.contains(instruction_address));
+
+        if let Some(block) = block {
+            let offset = address - block.entry as usize;
+
+            return self.faults.handle_site(
+                &block.patches,
+                block.entry,
+                offset,
+                arena,
+                self.policy(),
+            );
+        }
+
+        self.faults
+            .handle_stub(instruction_address, arena)
+            .unwrap_or(Err(FaultError::MissingBlock))
+    }
+
+    fn policy(&self) -> FaultPolicy {
+        let page_table = match &self.memory {
+            DataMemory::Fastmem(memory) => memory.page_table,
+            _ => None,
         };
 
-        let offset = address - block.entry as usize;
+        FaultPolicy {
+            threshold: self.compiler.config.fault_patch_threshold,
+            page_table,
+            scratch: self.registers.stub_scratch,
+            memory: self.registers.memory,
+        }
+    }
 
-        block
-            .patches
-            .apply(block.entry, offset, &self.compiler.arena)
+    pub fn fault_statistics(&self) -> FaultStatistics {
+        self.faults.statistics()
     }
 
     fn dispatch_entry(&self, key: u64) -> &DispatchEntry {
         let table = unsafe { self.dispatch.as_ref() };
-
-        &table[(key >> self.compiler.config.dispatch_shift) as usize % DISPATCH_SLOTS]
+        &table[((key >> self.compiler.config.dispatch_shift) ^ (key >> link::KEY_MIX_SHIFT))
+            as usize
+            % DISPATCH_SLOTS]
     }
 
     pub fn run(
@@ -668,6 +666,23 @@ impl<'a, F: Frontend> Jit<'a, F> {
         state: &mut F::State,
         signal_pointer: &AtomicPtr<()>,
     ) -> Result<(), JitError> {
+        let mut location = at;
+
+        loop {
+            let Some(missing) = self.run_cached(location, state, signal_pointer)? else {
+                return Ok(());
+            };
+            self.precompile(code, missing)?;
+            location = missing;
+        }
+    }
+
+    pub fn run_cached(
+        &mut self,
+        at: F::Location,
+        state: &mut F::State,
+        signal_pointer: &AtomicPtr<()>,
+    ) -> Result<Option<F::Location>, JitError> {
         if self.poisoned {
             return Err(JitError::CacheUnavailable);
         }
@@ -682,49 +697,42 @@ impl<'a, F: Frontend> Jit<'a, F> {
             }
             _ => (ptr::null_mut(), 0),
         };
+        let key = at.key();
+        let dispatch = self.dispatch_entry(key);
+        let entry = if dispatch.tag.get() == key {
+            unsafe { (*dispatch.link.get()).entry.get() }
+        } else {
+            ptr::null()
+        };
 
-        let mut key = at.key();
-
-        loop {
-            let dispatch = self.dispatch_entry(key);
-
-            let mut entry = ptr::null();
-
-            if dispatch.tag.get() == key {
-                entry = unsafe { (*dispatch.link.get()).entry.get() };
-            }
-
-            if entry.is_null() {
-                entry = self.miss(code, key)?;
-            }
-
-            if self.required_memory > memory_limit {
-                return Err(JitError::Memory(key));
-            }
-
-            let mut context = RunContext {
-                next: key,
-                status: link::CONTINUE,
-                exit: self.exit,
-                dispatch: self.dispatch.as_ptr().cast(),
-            };
-
-            let enter = self.enter;
-            signal_pointer.store(ptr::from_mut(self).cast(), Ordering::Release);
-
-            unsafe { enter(ptr::from_mut(state).cast(), memory, &mut context, entry) };
-            signal_pointer.store(ptr::null_mut(), Ordering::Release);
-
-            key = context.next;
-
-            if context.status == link::EXIT {
-                return Ok(());
-            }
-
-            self.builder
-                .frontend()
-                .write_location(state, F::Location::from_key(key));
+        if entry.is_null() {
+            return Ok(Some(at));
         }
+
+        if self.required_memory > memory_limit {
+            return Err(JitError::Memory(key));
+        }
+
+        let mut context = RunContext {
+            next: key,
+            status: link::CONTINUE,
+            exit: self.exit,
+            dispatch: self.dispatch.as_ptr().cast(),
+        };
+        let enter = self.enter;
+        signal_pointer.store(ptr::from_mut(self).cast(), Ordering::Release);
+
+        unsafe { enter(ptr::from_mut(state).cast(), memory, &mut context, entry) };
+        signal_pointer.store(ptr::null_mut(), Ordering::Release);
+
+        if context.status == link::EXIT {
+            return Ok(None);
+        }
+
+        let next = F::Location::from_key(context.next);
+        self.builder.frontend().write_location(state, next);
+
+        Ok(Some(next))
     }
 
     #[cold]
@@ -774,6 +782,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
                 }
 
                 let entry = compiled.entry;
+                self.entries.insert(entry as usize, key);
                 self.lookup.insert(key, compiled);
                 entry
             }
@@ -854,7 +863,10 @@ impl<'a, F: Frontend> Jit<'a, F> {
             link.cell().entry.set(ptr::null());
         }
 
-        self.lookup.remove(&key);
+        if let Some(block) = self.lookup.remove(&key) {
+            self.entries.remove(&(block.entry as usize));
+            self.faults.forget(&block.patches);
+        }
 
         for page in self.block_pages.remove(&key).unwrap_or_default() {
             let Entry::Occupied(mut blocks) = self.pages.entry(page) else {
@@ -902,6 +914,8 @@ impl<'a, F: Frontend> Jit<'a, F> {
         let empty = self.empty.as_ptr();
 
         self.lookup.clear();
+        self.entries.clear();
+        self.faults.clear();
         self.pages.clear();
         self.block_pages.clear();
 

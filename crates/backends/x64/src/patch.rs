@@ -1,9 +1,12 @@
+use std::io;
+
 use jit_mir::PhysicalRegister;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchError {
     MissingTrampoline,
     TrampolineOutOfRange,
+    StubFailed,
     WriteFailed,
 }
 
@@ -16,10 +19,28 @@ pub enum FaultError {
     Patch(PatchError),
 }
 
+impl From<io::Error> for FaultError {
+    fn from(_: io::Error) -> Self {
+        Self::Patch(PatchError::WriteFailed)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultResult {
     Handled,
+    Redirect {
+        target: *const u8,
+        return_address: *const u8,
+    },
     NotOurs,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FaultStatistics {
+    pub redirected: u64,
+    pub patched_calls: u64,
+    pub stubs: u64,
+    pub stub_calls: u64,
 }
 
 pub struct PatchSite {

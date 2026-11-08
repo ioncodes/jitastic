@@ -34,14 +34,28 @@ impl CodeArena {
     }
 
     pub fn allocate(&self, code: &[u8]) -> io::Result<*const u8> {
+        let start = self.used.get().next_multiple_of(CODE_ALIGNMENT);
+        self.place(start, code)
+    }
+
+    pub fn allocate_with<E: From<io::Error>>(
+        &self,
+        code: impl FnOnce(*const u8) -> Result<Vec<u8>, E>,
+    ) -> Result<*const u8, E> {
+        let start = self.used.get().next_multiple_of(CODE_ALIGNMENT);
+        let address = unsafe { self.mapping.executable.as_ptr().add(start) };
+        let code = code(address)?;
+
+        Ok(self.place(start, &code)?)
+    }
+
+    fn place(&self, start: usize, code: &[u8]) -> io::Result<*const u8> {
         if code.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "cannot allocate empty code",
             ));
         }
-
-        let start = self.used.get().next_multiple_of(CODE_ALIGNMENT);
 
         if code.len() > self.capacity - start {
             return Err(io::Error::new(

@@ -11,6 +11,7 @@ mod windows {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
         VirtualFree,
     };
+    use x64::FaultResult;
 
     pub fn map(size: usize, accessible: usize) -> *mut u8 {
         let base = unsafe { VirtualAlloc(ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS) };
@@ -36,10 +37,20 @@ mod windows {
         let instruction_address = record.ExceptionAddress.cast::<u8>().cast_const();
         let fault_address = record.ExceptionInformation[1] as *const u8;
 
-        if crate::handle_fault(instruction_address, fault_address) {
-            EXCEPTION_CONTINUE_EXECUTION
-        } else {
-            EXCEPTION_CONTINUE_SEARCH
+        match crate::handle_fault(instruction_address, fault_address) {
+            FaultResult::Handled => EXCEPTION_CONTINUE_EXECUTION,
+            FaultResult::Redirect {
+                target,
+                return_address,
+            } => {
+                let context = unsafe { &mut *(*pointers).ContextRecord };
+                context.Rsp -= 8;
+                unsafe { (context.Rsp as *mut u64).write(return_address as u64) };
+                context.Rip = target as u64;
+
+                EXCEPTION_CONTINUE_EXECUTION
+            }
+            FaultResult::NotOurs => EXCEPTION_CONTINUE_SEARCH,
         }
     }
 
@@ -52,6 +63,8 @@ mod windows {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ptr;
+
+    use x64::FaultResult;
 
     pub fn map(size: usize, accessible: usize) -> *mut u8 {
         let base = unsafe {
@@ -80,12 +93,22 @@ mod linux {
         info: *mut libc::siginfo_t,
         context: *mut libc::c_void,
     ) {
-        let context = unsafe { &*context.cast::<libc::ucontext_t>() };
+        let context = unsafe { &mut *context.cast::<libc::ucontext_t>() };
         let instruction_address = context.uc_mcontext.gregs[libc::REG_RIP as usize] as *const u8;
         let fault_address = unsafe { (*info).si_addr() }.cast::<u8>().cast_const();
 
-        if !crate::handle_fault(instruction_address, fault_address) {
-            std::process::abort();
+        match crate::handle_fault(instruction_address, fault_address) {
+            FaultResult::Handled => {}
+            FaultResult::Redirect {
+                target,
+                return_address,
+            } => {
+                let stack = &mut context.uc_mcontext.gregs[libc::REG_RSP as usize];
+                *stack -= 8;
+                unsafe { (*stack as *mut u64).write(return_address as u64) };
+                context.uc_mcontext.gregs[libc::REG_RIP as usize] = target as i64;
+            }
+            FaultResult::NotOurs => std::process::abort(),
         }
     }
 

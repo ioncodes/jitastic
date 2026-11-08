@@ -64,8 +64,8 @@ impl<'a> Rewriter<'a> {
         let instruction = source.instructions[index];
 
         let imm = match instruction.opcode {
-            Opcode::Select => self.map(instruction.select_cond()).0,
-            Opcode::Call => {
+            opcode if opcode.imm_is_value() => self.map(Value(instruction.imm)).0,
+            opcode if opcode.is_call() => {
                 let call = &source.calls[instruction.imm as usize];
                 let arguments = source.call_args(call).expect("call arguments out of range");
                 let start = u32::try_from(self.output.call_arguments.len())

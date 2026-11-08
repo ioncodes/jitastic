@@ -58,20 +58,17 @@ thread_local! {
     static SIGNAL_POINTER: AtomicPtr<()> = const { AtomicPtr::new(ptr::null_mut()) };
 }
 
-fn handle_fault(instruction_address: *const u8, fault_address: *const u8) -> bool {
+fn handle_fault(instruction_address: *const u8, fault_address: *const u8) -> FaultResult {
     let Ok(pointer) = SIGNAL_POINTER.try_with(|pointer| pointer.load(Ordering::Acquire)) else {
-        return false;
+        return FaultResult::NotOurs;
     };
 
     let Some(jit) = (unsafe { pointer.cast::<Jit<'_, BrainfuckFrontend>>().as_ref() }) else {
-        return false;
+        return FaultResult::NotOurs;
     };
 
-    match jit.handle_fault(instruction_address, fault_address) {
-        Ok(FaultResult::Handled) => true,
-        Ok(FaultResult::NotOurs) => false,
-        Err(_) => std::process::abort(),
-    }
+    jit.handle_fault(instruction_address, fault_address)
+        .unwrap_or_else(|_| std::process::abort())
 }
 
 unsafe extern "C" fn read_tape(tape: *mut u8, address: u64, _size: u32) -> u64 {
@@ -117,6 +114,7 @@ fn main() {
                 read: read_tape,
                 write: write_tape,
             },
+            page_table: None,
         }),
     )
     .expect("cannot create the JIT");

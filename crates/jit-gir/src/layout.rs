@@ -125,6 +125,10 @@ impl SlotSet {
         SlotSet(std::array::from_fn(|i| self.0[i] & !other.0[i]))
     }
 
+    pub fn intersection(self, other: Self) -> Self {
+        SlotSet(std::array::from_fn(|i| self.0[i] & other.0[i]))
+    }
+
     pub fn iter(self) -> impl Iterator<Item = Slot> {
         self.0.into_iter().enumerate().flat_map(|(word, mut bits)| {
             std::iter::from_fn(move || {

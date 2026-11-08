@@ -7,10 +7,30 @@ use iced_x86::code_asm::*;
 use jit_mir::PhysicalRegister;
 use jit_rt::CodeArena;
 
-use crate::emit::{ALLOCATABLE_REGISTERS, GPR32, GPR64};
+use crate::emit::{ALLOCATABLE_REGISTERS, GPR32, GPR64, XMM};
 use crate::{AssemblyError, CallingConvention, PatchSite, PinnedField};
 
-const LINK_REGISTERS: [PhysicalRegister; 10] = [
+const STUB_SCRATCH_REGISTER: u8 = 12;
+
+const CALLEE_SAVED_XMM: usize = 6;
+
+const LINK_REGISTERS: [PhysicalRegister; 26] = [
+    PhysicalRegister::float(0),
+    PhysicalRegister::float(1),
+    PhysicalRegister::float(2),
+    PhysicalRegister::float(3),
+    PhysicalRegister::float(4),
+    PhysicalRegister::float(5),
+    PhysicalRegister::float(6),
+    PhysicalRegister::float(7),
+    PhysicalRegister::float(8),
+    PhysicalRegister::float(9),
+    PhysicalRegister::float(10),
+    PhysicalRegister::float(11),
+    PhysicalRegister::float(12),
+    PhysicalRegister::float(13),
+    PhysicalRegister::float(14),
+    PhysicalRegister::float(15),
     PhysicalRegister::integer(0),
     PhysicalRegister::integer(1),
     PhysicalRegister::integer(2),
@@ -29,6 +49,7 @@ pub(crate) const PINNED_REGISTERS: [PhysicalRegister; 2] =
 const SUCCESSOR_PLACEHOLDER: u64 = 0x6969_6767_6969_6767;
 
 pub(crate) const FRAME_SIZE: i32 = 4088;
+pub(crate) const KEY_MIX_SHIFT: u32 = 32;
 
 pub(crate) const EXIT: u64 = 0;
 pub(crate) const CONTINUE: u64 = 1;
@@ -51,6 +72,7 @@ pub(crate) struct Registers {
     pub run: u8,
     pub fields: Vec<PinnedField>,
     pub allocatable: Vec<PhysicalRegister>,
+    pub stub_scratch: Option<u8>,
     stubs: Option<Stubs>,
 }
 
@@ -64,18 +86,22 @@ impl Registers {
             run: 13,
             fields,
             allocatable,
+            stub_scratch: None,
             stubs: None,
         }
     }
 
     pub fn linked(fields: Vec<PinnedField>) -> Result<Self, AssemblyError> {
         let allocatable = unpinned(&LINK_REGISTERS, &fields);
+        debug_assert!(!allocatable.contains(&PhysicalRegister::integer(STUB_SCRATCH_REGISTER)));
+
         let mut registers = Self {
             context: 15,
             memory: 14,
             run: 13,
             fields,
             allocatable,
+            stub_scratch: Some(STUB_SCRATCH_REGISTER),
             stubs: None,
         };
 
@@ -336,18 +362,31 @@ pub(crate) fn trampoline(
     let memory = GPR64[usize::from(registers.memory)];
     let run = GPR64[usize::from(registers.run)];
 
-    let (saved, arguments): (&[AsmRegister64], [AsmRegister64; 4]) = match convention {
-        CallingConvention::Windows => (
-            &[rbx, rbp, rsi, rdi, r12, r13, r14, r15],
-            [rcx, rdx, r8, r9],
-        ),
-        CallingConvention::SystemV => (&[rbx, rbp, r12, r13, r14, r15], [rdi, rsi, rdx, rcx]),
-    };
+    let (saved, saved_xmm, arguments): (&[AsmRegister64], &[AsmRegisterXmm], [AsmRegister64; 4]) =
+        match convention {
+            CallingConvention::Windows => (
+                &[rbx, rbp, rsi, rdi, r12, r13, r14, r15],
+                &XMM[CALLEE_SAVED_XMM..],
+                [rcx, rdx, r8, r9],
+            ),
+            CallingConvention::SystemV => {
+                (&[rbx, rbp, r12, r13, r14, r15], &[], [rdi, rsi, rdx, rcx])
+            }
+        };
+    let xmm_bytes = (saved_xmm.len() * 16) as i32;
 
     let mut code = CodeAssembler::new(64)?;
 
     for &register in saved {
         code.push(register)?;
+    }
+
+    if xmm_bytes != 0 {
+        code.sub(rsp, xmm_bytes)?;
+
+        for (index, &register) in saved_xmm.iter().enumerate() {
+            code.movdqu(xmmword_ptr(rsp + index as i32 * 16), register)?;
+        }
     }
 
     code.sub(rsp, FRAME_SIZE)?;
@@ -373,6 +412,14 @@ pub(crate) fn trampoline(
     }
 
     code.add(rsp, FRAME_SIZE)?;
+
+    if xmm_bytes != 0 {
+        for (index, &register) in saved_xmm.iter().enumerate() {
+            code.movdqu(register, xmmword_ptr(rsp + index as i32 * 16))?;
+        }
+
+        code.add(rsp, xmm_bytes)?;
+    }
 
     for &register in saved.iter().rev() {
         code.pop(register)?;

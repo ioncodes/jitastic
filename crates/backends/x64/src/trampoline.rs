@@ -5,7 +5,7 @@ use jit_gir::Endian;
 use jit_mir::{PhysicalRegister, RegisterClass};
 use jit_rt::MemoryAccessCallbacks;
 
-use crate::emit::GPR64;
+use crate::emit::{GPR64, XMM};
 use crate::{AssemblyError, CallingConvention, PatchKind, PatchSite};
 
 const SAVED_REGISTERS: [AsmRegister64; 10] = [rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, r15];
@@ -102,12 +102,24 @@ fn emit_trampoline_prologue(code: &mut CodeAssembler) -> Result<(), AssemblyErro
     }
 
     code.mov(r15, rsp)?;
+    code.sub(rsp, (XMM.len() * 16) as i32)?;
+
+    for (index, register) in XMM.into_iter().enumerate() {
+        let offset = -((index + 1) as i32 * 16);
+        code.movdqu(xmmword_ptr(r15 + offset), register)?;
+    }
+
     code.and(rsp, -16i32)?;
 
     Ok(())
 }
 
 fn emit_trampoline_epilogue(code: &mut CodeAssembler) -> Result<(), AssemblyError> {
+    for (index, register) in XMM.into_iter().enumerate() {
+        let offset = -((index + 1) as i32 * 16);
+        code.movdqu(register, xmmword_ptr(r15 + offset))?;
+    }
+
     code.mov(rsp, r15)?;
     for register in SAVED_REGISTERS.into_iter().rev() {
         restore_register(code, register)?;
