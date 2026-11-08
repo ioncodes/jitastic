@@ -1,3 +1,5 @@
+mod predicates;
+
 use std::collections::HashMap;
 
 use crate::ir::sign_extend;
@@ -27,6 +29,10 @@ pub struct FunctionBuilder {
     masks: Vec<(Value, Value)>,
     cached: Option<CachedAccess>,
     assumed: SlotSet,
+    expressions: HashMap<(Opcode, Type, [Value; 3], u32), Value>,
+    bit_predicates: HashMap<(Value, u32), Option<Value>>,
+    flag_predicates: HashMap<Value, (Value, FlagCondition)>,
+    insertions: HashMap<Value, (Value, Vec<(u64, Value)>)>,
     consts: HashMap<(Type, u64), Value>,
 }
 
@@ -50,6 +56,10 @@ impl FunctionBuilder {
             masks: Vec::new(),
             cached: None,
             assumed: SlotSet::empty(),
+            expressions: HashMap::new(),
+            bit_predicates: HashMap::new(),
+            flag_predicates: HashMap::new(),
+            insertions: HashMap::new(),
             consts: HashMap::new(),
         }
     }
@@ -62,6 +72,10 @@ impl FunctionBuilder {
         self.cached = None;
         self.assumed.clear();
         self.consts.clear();
+        self.expressions.clear();
+        self.bit_predicates.clear();
+        self.flag_predicates.clear();
+        self.insertions.clear();
     }
 
     pub fn function(&self) -> &Function {
@@ -138,9 +152,7 @@ impl FunctionBuilder {
         }
 
         let ty = self.layout.slot(slot).ty;
-        let value = self
-            .function
-            .push(Opcode::GetState, ty, [Value::NONE; 3], slot.0.into());
+        let value = self.emit(Opcode::GetState, ty, [Value::NONE; 3], slot.0.into());
 
         self.cache[slot.index()] = Some(value);
         value
@@ -176,7 +188,7 @@ impl FunctionBuilder {
             ..
         } = *cached;
 
-        self.function.push(
+        self.emit(
             Opcode::Store,
             Type::Void,
             [address, value, Value::NONE],
@@ -202,7 +214,7 @@ impl FunctionBuilder {
         for slot in written.iter() {
             let value = self.cache[slot.index()].expect("dirty slot has a cached value");
 
-            self.function.push(
+            self.emit(
                 Opcode::SetState,
                 Type::Void,
                 [value, Value::NONE, Value::NONE],
@@ -241,8 +253,7 @@ impl FunctionBuilder {
             return self.iconst(ty, swapped);
         }
 
-        self.function
-            .push(Opcode::Bswap, ty, [value, Value::NONE, Value::NONE], size)
+        self.emit(Opcode::Bswap, ty, [value, Value::NONE, Value::NONE], size)
     }
 
     pub fn binary(&mut self, opcode: Opcode, a: Value, b: Value) -> Value {
@@ -256,12 +267,19 @@ impl FunctionBuilder {
             "invalid binary operand type"
         );
 
+        if self.optimizations.packed_bits
+            && ty == Type::Bool
+            && let Some(value) = self.combine_predicates(opcode, a, b)
+        {
+            return value;
+        }
+
         match self.function.simplify_binary(opcode, a, b) {
             Simplified::Value(value) => value,
             Simplified::Const(value) => self.iconst(ty, value),
             Simplified::Operands(a, b) => match self.fold(opcode, ty, a, b) {
                 Some(value) => value,
-                None => self.function.push(opcode, ty, [a, b, Value::NONE], 0),
+                None => self.emit(opcode, ty, [a, b, Value::NONE], 0),
             },
         }
     }
@@ -270,7 +288,7 @@ impl FunctionBuilder {
         let ty = self.function.value_type(a);
         assert!(ty.is_float(), "unsupported floating point type");
         assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
-        self.function.push(
+        self.emit(
             Opcode::Fcmp,
             Type::Bool,
             [a, b, Value::NONE],
@@ -284,7 +302,7 @@ impl FunctionBuilder {
         assert!(ty.is_float(), "unsupported floating point type");
         assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
         assert_eq!(ty, self.function.value_type(addend), "addend type mismatch");
-        self.function.push(opcode, ty, [a, b, addend], 0)
+        self.emit(opcode, ty, [a, b, addend], 0)
     }
 
     pub fn float_unary(&mut self, opcode: Opcode, ty: Type, source: Value) -> Value {
@@ -293,8 +311,7 @@ impl FunctionBuilder {
             opcode.converts(from, ty),
             "invalid floating point unary operation"
         );
-        self.function
-            .push(opcode, ty, [source, Value::NONE, Value::NONE], 0)
+        self.emit(opcode, ty, [source, Value::NONE, Value::NONE], 0)
     }
 
     pub fn float_binary(&mut self, opcode: Opcode, a: Value, b: Value) -> Value {
@@ -305,11 +322,14 @@ impl FunctionBuilder {
         let ty = self.function.value_type(a);
         assert!(ty.is_float(), "unsupported floating point type");
         assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
-        self.function.push(opcode, ty, [a, b, Value::NONE], 0)
+        self.emit(opcode, ty, [a, b, Value::NONE], 0)
     }
 
     pub fn binary_flags(&mut self, opcode: Opcode, a: Value, b: Value) -> (Value, Value) {
-        assert!(opcode.is_binary(), "expected binary opcode");
+        assert!(
+            opcode.is_binary() && opcode.supports_flags(),
+            "unsupported flag producer"
+        );
 
         let ty = self.function.value_type(a);
         assert!(ty.is_int(), "expected integer operands");
@@ -319,9 +339,20 @@ impl FunctionBuilder {
             && self.const_value(a).is_some()
             && self.const_value(b).is_none();
         let (a, b) = if swap { (b, a) } else { (a, b) };
-        let result = self.function.push(opcode, ty, [a, b, Value::NONE], 0);
+        let result = self.emit(opcode, ty, [a, b, Value::NONE], 0);
 
-        (result, Value::Flags(result.into()))
+        let flags = Value::Flags(result.into());
+        let simplified = if self.optimizations.fold_flags {
+            match self.function.simplify_binary(opcode, a, b) {
+                Simplified::Const(value) => self.iconst(ty, value),
+                Simplified::Value(value) => value,
+                Simplified::Operands(..) => result,
+            }
+        } else {
+            result
+        };
+
+        (simplified, flags)
     }
 
     pub fn ternary(&mut self, opcode: Opcode, a: Value, b: Value, carry: Value) -> Value {
@@ -340,7 +371,7 @@ impl FunctionBuilder {
             "expected boolean carry"
         );
 
-        self.function.push(opcode, ty, [a, b, carry], 0)
+        self.emit(opcode, ty, [a, b, carry], 0)
     }
 
     pub fn ternary_flags(
@@ -350,9 +381,29 @@ impl FunctionBuilder {
         b: Value,
         carry: Value,
     ) -> (Value, Value) {
-        let result = self.ternary(opcode, a, b, carry);
+        if self.optimizations.fold_flags
+            && let Some(carry) = self.const_value(carry)
+            && (opcode == Opcode::Iadc && carry == 0 || opcode == Opcode::Isbc && carry != 0)
+        {
+            let binary = if opcode == Opcode::Iadc {
+                Opcode::Iadd
+            } else {
+                Opcode::Isub
+            };
+            return self.binary_flags(binary, a, b);
+        }
 
-        (result, Value::Flags(result.into()))
+        let producer = self.ternary(opcode, a, b, carry);
+        let flags = Value::Flags(producer.into());
+        let result = if self.optimizations.fold_flags {
+            self.constant_flags(flags)
+                .map(|(result, ..)| self.iconst(self.function.value_type(a), result))
+                .unwrap_or(producer)
+        } else {
+            producer
+        };
+
+        (result, flags)
     }
 
     fn fold(&mut self, opcode: Opcode, ty: Type, a: Value, b: Value) -> Option<Value> {
@@ -479,8 +530,7 @@ impl FunctionBuilder {
             return self.iconst(ty, !value);
         }
 
-        self.function
-            .push(Opcode::Bnot, ty, [a, Value::NONE, Value::NONE], 0)
+        self.emit(Opcode::Bnot, ty, [a, Value::NONE, Value::NONE], 0)
     }
 
     fn convert(&mut self, opcode: Opcode, ty: Type, a: Value) -> Value {
@@ -505,8 +555,7 @@ impl FunctionBuilder {
             return self.iconst(ty, value);
         }
 
-        self.function
-            .push(opcode, ty, [a, Value::NONE, Value::NONE], 0)
+        self.emit(opcode, ty, [a, Value::NONE, Value::NONE], 0)
     }
 
     pub fn zext(&mut self, ty: Type, a: Value) -> Value {
@@ -533,8 +582,7 @@ impl FunctionBuilder {
             );
         }
 
-        self.function
-            .push(Opcode::Clz, ty, [a, Value::NONE, Value::NONE], 0)
+        self.emit(Opcode::Clz, ty, [a, Value::NONE, Value::NONE], 0)
     }
 
     pub fn icmp(&mut self, condition: Condition, a: Value, b: Value) -> Value {
@@ -547,7 +595,41 @@ impl FunctionBuilder {
             return self.bconst(condition.eval(x, y, ty.bits()));
         }
 
-        self.function.push(
+        if a == b {
+            return self.bconst(condition.eval(0, 0, ty.bits()));
+        }
+
+        if ty == Type::Bool && matches!(condition, Condition::Eq | Condition::Ne) {
+            if let Some(right) = self.const_value(b) {
+                return if (right != 0) == (condition == Condition::Eq) {
+                    a
+                } else {
+                    self.not(a)
+                };
+            }
+            if self.optimizations.packed_bits
+                && let Some(value) = self.combine_predicates(Opcode::Bxor, a, b)
+            {
+                return if condition == Condition::Eq {
+                    self.not(value)
+                } else {
+                    value
+                };
+            }
+        }
+
+        if self.optimizations.packed_bits
+            && matches!(condition, Condition::Eq | Condition::Ne)
+            && let Some(value) = self.masked_comparison(a, b)
+        {
+            return if condition == Condition::Eq {
+                value
+            } else {
+                self.not(value)
+            };
+        }
+
+        self.emit(
             Opcode::Icmp,
             Type::Bool,
             [a, b, Value::NONE],
@@ -561,13 +643,30 @@ impl FunctionBuilder {
             Type::Flags,
             "expected flags"
         );
+        assert!(
+            self.function.instruction(flags).opcode.supports_flags(),
+            "unsupported flag producer"
+        );
 
-        self.function.push(
-            Opcode::TestFlags,
-            Type::Bool,
-            [flags, Value::NONE, Value::NONE],
-            condition as u32,
-        )
+        let value = if self.optimizations.fold_flags {
+            self.fold_flag_test(flags, condition)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            self.emit(
+                Opcode::TestFlags,
+                Type::Bool,
+                [flags, Value::NONE, Value::NONE],
+                condition as u32,
+            )
+        });
+
+        if self.const_value(value).is_none() {
+            self.flag_predicates.insert(value, (flags, condition));
+        }
+
+        value
     }
 
     pub fn select(&mut self, condition: Value, a: Value, b: Value) -> Value {
@@ -588,7 +687,7 @@ impl FunctionBuilder {
             None => {}
         }
 
-        self.function.push(
+        self.emit(
             Opcode::Select,
             ty,
             [a, b, Value::NONE],
@@ -640,9 +739,7 @@ impl FunctionBuilder {
 
         self.flush_memory();
 
-        let value = self
-            .function
-            .push(Opcode::Load, ty, [address, Value::NONE, Value::NONE], size);
+        let value = self.emit(Opcode::Load, ty, [address, Value::NONE, Value::NONE], size);
 
         if self.optimizations.forward_stores {
             self.cached = Some(CachedAccess {
@@ -669,7 +766,7 @@ impl FunctionBuilder {
         let address = self.mask_address(address);
 
         if !self.optimizations.forward_stores {
-            self.function.push(
+            self.emit(
                 Opcode::Store,
                 Type::Void,
                 [address, value, Value::NONE],
@@ -703,7 +800,7 @@ impl FunctionBuilder {
         );
         self.flush_memory();
         self.cached = None;
-        self.function.push(
+        self.emit(
             Opcode::LoadHost,
             ty,
             [address, Value::NONE, Value::NONE],
@@ -724,7 +821,7 @@ impl FunctionBuilder {
         );
         self.flush_memory();
         self.cached = None;
-        self.function.push(
+        self.emit(
             Opcode::StoreHost,
             Type::Void,
             [address, value, Value::NONE],
@@ -804,7 +901,7 @@ impl FunctionBuilder {
             arguments: start..end,
         });
 
-        let value = self.function.push(
+        let value = self.emit(
             if condition.is_some() {
                 Opcode::CallIf
             } else {
@@ -834,7 +931,7 @@ impl FunctionBuilder {
         }
 
         self.write_back(false);
-        self.function.push(
+        self.emit(
             Opcode::ExitIf,
             Type::Void,
             [condition, Value::NONE, Value::NONE],
@@ -844,16 +941,14 @@ impl FunctionBuilder {
 
     pub fn exit(&mut self) {
         self.write_back(false);
-        self.function
-            .push(Opcode::Exit, Type::Void, [Value::NONE; 3], 0);
+        self.emit(Opcode::Exit, Type::Void, [Value::NONE; 3], 0);
     }
 
     pub fn jump(&mut self, target: impl Location) {
         self.write_back(true);
 
         let index = self.function.push_target(target.key());
-        self.function
-            .push(Opcode::Jump, Type::Void, [Value::NONE; 3], index);
+        self.emit(Opcode::Jump, Type::Void, [Value::NONE; 3], index);
     }
 
     pub fn jump_if(&mut self, condition: Value, target: impl Location) {
@@ -870,7 +965,7 @@ impl FunctionBuilder {
         self.write_back(true);
 
         let index = self.function.push_target(target.key());
-        self.function.push(
+        self.emit(
             Opcode::JumpIf,
             Type::Void,
             [condition, Value::NONE, Value::NONE],
@@ -892,8 +987,7 @@ impl FunctionBuilder {
         );
 
         self.write_back(true);
-        self.function
-            .push(opcode, Type::Void, [target, Value::NONE, Value::NONE], 0);
+        self.emit(opcode, Type::Void, [target, Value::NONE, Value::NONE], 0);
     }
 
     pub fn jump_indirect(&mut self, target: Value) {
@@ -906,7 +1000,6 @@ impl FunctionBuilder {
 
     pub fn push_return(&mut self, target: impl Location) {
         let index = self.function.push_target(target.key());
-        self.function
-            .push(Opcode::PushReturn, Type::Void, [Value::NONE; 3], index);
+        self.emit(Opcode::PushReturn, Type::Void, [Value::NONE; 3], index);
     }
 }

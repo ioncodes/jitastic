@@ -3,12 +3,13 @@ use std::hash::Hash;
 
 use crate::{FunctionBuilder, Guest};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CodeDependency(pub u64);
+
 pub trait GuestMem {
     fn read(&self, address: u64, buffer: &mut [u8]) -> bool;
 
-    fn page(&self, _address: u64) -> Option<u64> {
-        None
-    }
+    fn code_dependencies(&self, _address: u64, _length: usize, _output: &mut Vec<CodeDependency>) {}
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -806,6 +806,7 @@ impl Lowerer {
                             destination,
                             source,
                             bits,
+                            destination_bits: instruction.ty.bits(),
                         })
                     } else {
                         Some(Instruction::ZeroExtend {
@@ -814,6 +815,22 @@ impl Lowerer {
                             bits,
                         })
                     }
+                }
+                Opcode::SextInReg => {
+                    if !matches!(instruction.ty, Type::I32 | Type::I64)
+                        || self.value_type(function, a)? != instruction.ty
+                        || !matches!(instruction.imm, 8 | 16 | 32)
+                        || instruction.imm >= instruction.ty.bits()
+                    {
+                        return Err(self.error("invalid in-register sign extension"));
+                    }
+
+                    Some(Instruction::SignExtend {
+                        destination: result.expect("typed instructions have a result"),
+                        source: self.register(function, a)?,
+                        bits: instruction.imm,
+                        destination_bits: instruction.ty.bits(),
+                    })
                 }
                 Opcode::Clz => {
                     if !instruction.ty.is_int() || self.value_type(function, a)? != instruction.ty {

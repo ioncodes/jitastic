@@ -1,3 +1,7 @@
+mod active;
+
+pub use active::handle_fault;
+
 mod emit;
 mod fault;
 mod instruction;

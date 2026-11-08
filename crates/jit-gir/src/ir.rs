@@ -38,6 +38,7 @@ pub enum Opcode {
     Bswap,
     Zext,
     Sext,
+    SextInReg,
     Trunc,
     Clz,
     Icmp,
@@ -94,6 +95,7 @@ impl Opcode {
             Opcode::Bswap => "bswap",
             Opcode::Zext => "zext",
             Opcode::Sext => "sext",
+            Opcode::SextInReg => "sext_inreg",
             Opcode::Trunc => "trunc",
             Opcode::Clz => "clz",
             Opcode::Icmp => "icmp",
@@ -131,6 +133,7 @@ impl Opcode {
                     | Opcode::Bswap
                     | Opcode::Zext
                     | Opcode::Sext
+                    | Opcode::SextInReg
                     | Opcode::Trunc
                     | Opcode::Clz
                     | Opcode::Icmp
@@ -186,6 +189,13 @@ impl Opcode {
         }
     }
 
+    pub const fn supports_flags(self) -> bool {
+        matches!(
+            self,
+            Self::Iadd | Self::Isub | Self::Iadc | Self::Isbc | Self::Band | Self::Bor | Self::Bxor
+        )
+    }
+
     pub const fn is_binary(self) -> bool {
         self.is_bitwise()
             || self.is_shift()
@@ -238,6 +248,7 @@ impl Opcode {
             | Opcode::Bswap
             | Opcode::Zext
             | Opcode::Sext
+            | Opcode::SextInReg
             | Opcode::Trunc
             | Opcode::Clz
             | Opcode::Load
@@ -495,6 +506,40 @@ pub enum FlagCondition {
 }
 
 impl FlagCondition {
+    pub const fn inverted(self) -> Self {
+        match self {
+            Self::Zero => Self::NotZero,
+            Self::NotZero => Self::Zero,
+            Self::Carry => Self::NotCarry,
+            Self::NotCarry => Self::Carry,
+            Self::Negative => Self::NotNegative,
+            Self::NotNegative => Self::Negative,
+            Self::Overflow => Self::NotOverflow,
+            Self::NotOverflow => Self::Overflow,
+            Self::Less => Self::GreaterEqual,
+            Self::GreaterEqual => Self::Less,
+            Self::LessEqual => Self::Greater,
+            Self::Greater => Self::LessEqual,
+        }
+    }
+
+    pub const fn eval(self, negative: bool, zero: bool, carry: bool, overflow: bool) -> bool {
+        match self {
+            Self::Zero => zero,
+            Self::NotZero => !zero,
+            Self::Carry => carry,
+            Self::NotCarry => !carry,
+            Self::Negative => negative,
+            Self::NotNegative => !negative,
+            Self::Overflow => overflow,
+            Self::NotOverflow => !overflow,
+            Self::Less => negative != overflow,
+            Self::GreaterEqual => negative == overflow,
+            Self::LessEqual => zero || negative != overflow,
+            Self::Greater => !zero && negative == overflow,
+        }
+    }
+
     const ALL: [Self; 12] = [
         Self::Zero,
         Self::NotZero,
@@ -849,6 +894,7 @@ impl Function {
                 Ok(condition) => write!(out, " {condition}, {a}, {b}"),
                 Err(value) => write!(out, " <invalid condition {value}>, {a}, {b}"),
             },
+            Opcode::SextInReg => write!(out, " .{imm} {a}"),
             Opcode::Bswap => write!(out, " .{imm} {a}"),
             Opcode::TestFlags => match FlagCondition::try_from(imm) {
                 Ok(condition) => write!(out, " {condition}, {a}"),

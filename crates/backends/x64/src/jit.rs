@@ -1,3 +1,4 @@
+use crate::active::ActiveRun;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -6,11 +7,10 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicPtr, Ordering};
 
 use jit_gir::{
-    BlockBuilder, Effects, Frontend, Function, Guest, GuestMem, Location, Opcode, Optimizations,
-    SlotLayout, SlotSet, Type,
+    BlockBuilder, CodeDependency, Effects, Frontend, Function, Guest, GuestMem, Location, Opcode,
+    Optimizations, SlotLayout, SlotSet, Type,
 };
 use jit_mir::{Allocation, AllocationError, LocalAllocator, MachineFunction};
 use jit_rt::{CodeArena, DataMemory, Fastmem, MemoryAccess};
@@ -27,6 +27,27 @@ use crate::{
     LowerError, Lowerer, PatchSite, PinnedField, Trampoline, TrampolineInstance,
     collect_trampolines,
 };
+
+#[derive(Debug, Default)]
+pub struct Compilation {
+    pub compiled: bool,
+    pub activated_dependencies: Vec<CodeDependency>,
+}
+
+#[derive(Debug)]
+pub struct Invalidation<L> {
+    pub locations: Vec<L>,
+    pub released_dependencies: Vec<CodeDependency>,
+}
+
+impl<L> Default for Invalidation<L> {
+    fn default() -> Self {
+        Self {
+            locations: Vec::new(),
+            released_dependencies: Vec::new(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -265,7 +286,7 @@ impl<S> Block<S> {
 
     #[inline]
     pub fn run(&self, state: &mut S, memory: DataMemory<'_>) {
-        let memory = match (self.memory, memory) {
+        let memory_pointer = match (self.memory, &memory) {
             (Requirement::None, _) => ptr::null_mut(),
             (Requirement::Callbacks, DataMemory::Callbacks(callbacks)) => {
                 ptr::from_ref(callbacks).cast_mut().cast()
@@ -284,7 +305,9 @@ impl<S> Block<S> {
             (requirement, _) => panic!("block expects {requirement:?} guest memory"),
         };
 
-        unsafe { (self.entry)(ptr::from_mut(state).cast(), memory) }
+        let active = ActiveRun::new(ptr::from_ref(self).cast(), dispatch_block::<S>);
+        let _guard = self.fastmem.as_ref().map(|_| active.enter());
+        unsafe { (self.entry)(ptr::from_mut(state).cast(), memory_pointer) }
     }
 }
 
@@ -540,8 +563,8 @@ pub struct Jit<'a, F: Frontend> {
     lookup: HashMap<u64, LinkedBlock>,
     entries: BTreeMap<usize, u64>,
     faults: FaultState,
-    pages: HashMap<u64, Vec<u64>>,
-    block_pages: HashMap<u64, Vec<u64>>,
+    dependencies: HashMap<CodeDependency, Vec<u64>>,
+    block_dependencies: HashMap<u64, Vec<CodeDependency>>,
     empty: NonNull<EntryCell>,
     dispatch: NonNull<DispatchTable>,
     cells: SiteCells,
@@ -581,8 +604,8 @@ impl<'a, F: Frontend> Jit<'a, F> {
             lookup: HashMap::new(),
             entries: BTreeMap::new(),
             faults: FaultState::default(),
-            pages: HashMap::new(),
-            block_pages: HashMap::new(),
+            dependencies: HashMap::new(),
+            block_dependencies: HashMap::new(),
             empty,
             dispatch: NonNull::from(Box::leak(table)),
             cells: SiteCells::default(),
@@ -676,12 +699,11 @@ impl<'a, F: Frontend> Jit<'a, F> {
         code: &dyn GuestMem,
         at: F::Location,
         state: &mut F::State,
-        signal_pointer: &AtomicPtr<()>,
     ) -> Result<(), JitError> {
         let mut location = at;
 
         loop {
-            let Some(missing) = self.run_cached(location, state, signal_pointer)? else {
+            let Some(missing) = self.run_cached(location, state)? else {
                 return Ok(());
             };
             self.precompile(code, missing)?;
@@ -693,7 +715,6 @@ impl<'a, F: Frontend> Jit<'a, F> {
         &mut self,
         at: F::Location,
         state: &mut F::State,
-        signal_pointer: &AtomicPtr<()>,
     ) -> Result<Option<F::Location>, JitError> {
         if self.poisoned {
             return Err(JitError::CacheUnavailable);
@@ -705,7 +726,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
                 DataMemory::Direct(memory) | DataMemory::Fastmem(Fastmem { direct: memory, .. }),
             ) => (memory.base(), memory.size()),
             (MemoryAccess::Callbacks, DataMemory::Callbacks(callbacks)) => {
-                (ptr::from_ref(*callbacks).cast_mut().cast(), 1)
+                (ptr::from_ref(callbacks).cast_mut().cast(), 1)
             }
             _ => (ptr::null_mut(), 0),
         };
@@ -732,10 +753,10 @@ impl<'a, F: Frontend> Jit<'a, F> {
             dispatch: self.dispatch.as_ptr().cast(),
         };
         let enter = self.enter;
-        signal_pointer.store(ptr::from_mut(self).cast(), Ordering::Release);
-
+        let active = ActiveRun::new(ptr::from_ref(self).cast(), dispatch_jit::<F>);
+        let guard = matches!(self.memory, DataMemory::Fastmem(_)).then(|| active.enter());
         unsafe { enter(ptr::from_mut(state).cast(), memory, &mut context, entry) };
-        signal_pointer.store(ptr::null_mut(), Ordering::Release);
+        drop(guard);
 
         if context.status == link::EXIT {
             return Ok(None);
@@ -749,77 +770,84 @@ impl<'a, F: Frontend> Jit<'a, F> {
 
     #[cold]
     #[inline(never)]
-    fn miss(&mut self, code: &dyn GuestMem, key: u64) -> Result<LinkedEntry, JitError> {
-        let entry = match self.lookup.get(&key) {
-            Some(block) => block.entry,
-            None => {
-                let block = self
-                    .builder
-                    .build(code, F::Location::from_key(key))
-                    .ok_or(JitError::Translate(key))?;
-                let pages = block.pages;
+    fn miss(&mut self, code: &dyn GuestMem, key: u64) -> Result<Compilation, JitError> {
+        let mut outcome = Compilation::default();
 
-                let mut environment = LinkEnvironment {
-                    linking: self.compiler.config.linking,
-                    links: &mut self.links,
-                    cells: &mut self.cells,
-                    ring: self.ring.as_ptr(),
-                    empty: self.empty.as_ptr(),
-                    dispatch_shift: self.compiler.config.dispatch_shift,
-                };
+        if !self.lookup.contains_key(&key) {
+            let block = self
+                .builder
+                .build(code, F::Location::from_key(key))
+                .ok_or(JitError::Translate(key))?;
+            let dependencies = block.dependencies;
 
-                let compiled = self
-                    .compiler
-                    .compile_linked(
-                        block.function,
-                        key,
-                        &self.registers,
-                        &mut environment,
-                        &self.memory,
-                    )
-                    .inspect_err(|error| {
-                        if matches!(error, JitError::Patch(_)) {
-                            self.poisoned = true;
-                        }
-                    })?;
+            let mut environment = LinkEnvironment {
+                linking: self.compiler.config.linking,
+                links: &mut self.links,
+                cells: &mut self.cells,
+                ring: self.ring.as_ptr(),
+                empty: self.empty.as_ptr(),
+                dispatch_shift: self.compiler.config.dispatch_shift,
+            };
 
-                self.required_memory = self.required_memory.max(compiled.required_memory);
+            let compiled = self
+                .compiler
+                .compile_linked(
+                    block.function,
+                    key,
+                    &self.registers,
+                    &mut environment,
+                    &self.memory,
+                )
+                .inspect_err(|error| {
+                    if matches!(error, JitError::Patch(_)) {
+                        self.poisoned = true;
+                    }
+                })?;
 
-                for &page in &pages {
-                    self.pages.entry(page).or_default().push(key);
+            self.required_memory = self.required_memory.max(compiled.required_memory);
+
+            for &dependency in &dependencies {
+                let blocks = self.dependencies.entry(dependency).or_default();
+
+                if blocks.is_empty() {
+                    outcome.activated_dependencies.push(dependency);
                 }
 
-                if !pages.is_empty() {
-                    self.block_pages.insert(key, pages);
-                }
-
-                let entry = compiled.entry;
-                self.entries.insert(entry as usize, key);
-                self.lookup.insert(key, compiled);
-                entry
+                blocks.push(key);
             }
-        };
+
+            if !dependencies.is_empty() {
+                self.block_dependencies.insert(key, dependencies);
+            }
+
+            let entry = compiled.entry;
+            self.entries.insert(entry as usize, key);
+            self.lookup.insert(key, compiled);
+            outcome.compiled = true;
+        }
 
         let link = self.links.entry(key).or_default().entry.as_ptr();
         let dispatch = self.dispatch_entry(key);
         dispatch.tag.set(key);
         dispatch.link.set(link);
 
-        Ok(entry)
+        Ok(outcome)
     }
 
     pub fn block_count(&self) -> usize {
         self.lookup.len()
     }
 
-    pub fn precompile(&mut self, code: &dyn GuestMem, at: F::Location) -> Result<(), JitError> {
+    pub fn precompile(
+        &mut self,
+        code: &dyn GuestMem,
+        at: F::Location,
+    ) -> Result<Compilation, JitError> {
         if self.poisoned {
             return Err(JitError::CacheUnavailable);
         }
 
-        self.miss(code, at.key())?;
-
-        Ok(())
+        self.miss(code, at.key())
     }
 
     pub fn code(&self, at: F::Location) -> Option<&[u8]> {
@@ -855,12 +883,13 @@ impl<'a, F: Frontend> Jit<'a, F> {
         Ok(Listing { gir, mir, code })
     }
 
-    pub fn invalidate(&mut self, at: F::Location) -> Result<(), JitError> {
+    pub fn invalidate(&mut self, at: F::Location) -> Result<Invalidation<F::Location>, JitError> {
         if self.poisoned {
             return Err(JitError::CacheUnavailable);
         }
 
         let key = at.key();
+        let mut outcome = Invalidation::default();
 
         if let Some(link) = self.links.get_mut(&key) {
             for &patch in &link.incoming {
@@ -876,12 +905,13 @@ impl<'a, F: Frontend> Jit<'a, F> {
         }
 
         if let Some(block) = self.lookup.remove(&key) {
+            outcome.locations.push(at);
             self.entries.remove(&(block.entry as usize));
             self.faults.forget(&block.patches);
         }
 
-        for page in self.block_pages.remove(&key).unwrap_or_default() {
-            let Entry::Occupied(mut blocks) = self.pages.entry(page) else {
+        for page in self.block_dependencies.remove(&key).unwrap_or_default() {
+            let Entry::Occupied(mut blocks) = self.dependencies.entry(page) else {
                 continue;
             };
 
@@ -889,6 +919,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
 
             if blocks.get().is_empty() {
                 blocks.remove();
+                outcome.released_dependencies.push(page);
             }
         }
 
@@ -898,38 +929,75 @@ impl<'a, F: Frontend> Jit<'a, F> {
             dispatch.reset(self.empty.as_ptr());
         }
 
-        Ok(())
+        Ok(outcome)
     }
 
-    pub fn retain_pages(&mut self, mut keep: impl FnMut(u64) -> bool) -> Result<(), JitError> {
+    pub fn invalidate_dependency(
+        &mut self,
+        dependency: CodeDependency,
+    ) -> Result<Invalidation<F::Location>, JitError> {
+        let keys = self
+            .dependencies
+            .get(&dependency)
+            .cloned()
+            .unwrap_or_default();
+        self.invalidate_keys(keys)
+    }
+
+    pub fn retain_dependencies(
+        &mut self,
+        mut keep: impl FnMut(CodeDependency) -> bool,
+    ) -> Result<Invalidation<F::Location>, JitError> {
+        if self.poisoned {
+            return Err(JitError::CacheUnavailable);
+        }
+
         let mut stale = Vec::new();
 
-        for (&page, blocks) in &self.pages {
-            if !keep(page) {
+        for (&dependency, blocks) in &self.dependencies {
+            if !keep(dependency) {
                 stale.extend_from_slice(blocks);
             }
         }
 
         stale.sort_unstable();
         stale.dedup();
-
-        for key in stale {
-            self.invalidate(F::Location::from_key(key))?;
-        }
-
-        Ok(())
+        self.invalidate_keys(stale)
     }
 
-    pub fn clear(&mut self) -> Result<(), JitError> {
+    fn invalidate_keys(&mut self, keys: Vec<u64>) -> Result<Invalidation<F::Location>, JitError> {
+        if self.poisoned {
+            return Err(JitError::CacheUnavailable);
+        }
+
+        let mut outcome = Invalidation::default();
+
+        for key in keys {
+            let removed = self.invalidate(F::Location::from_key(key))?;
+            outcome.locations.extend(removed.locations);
+            outcome
+                .released_dependencies
+                .extend(removed.released_dependencies);
+        }
+
+        Ok(outcome)
+    }
+
+    pub fn clear(&mut self) -> Result<Invalidation<F::Location>, JitError> {
         let arena = Rc::new(CodeArena::new(self.compiler.config.arena_capacity)?);
         let (enter, exit) = create_trampoline(&arena, &self.registers)?;
         let empty = self.empty.as_ptr();
 
+        let outcome = Invalidation {
+            locations: self.locations().collect(),
+            released_dependencies: self.dependencies.keys().copied().collect(),
+        };
+
         self.lookup.clear();
         self.entries.clear();
         self.faults.clear();
-        self.pages.clear();
-        self.block_pages.clear();
+        self.dependencies.clear();
+        self.block_dependencies.clear();
 
         for entry in unsafe { self.dispatch.as_ref() } {
             entry.reset(empty);
@@ -945,7 +1013,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
         self.required_memory = 0;
         self.poisoned = false;
 
-        Ok(())
+        Ok(outcome)
     }
 }
 
@@ -960,4 +1028,20 @@ impl<F: Frontend> Drop for Jit<'_, F> {
             drop(Box::from_raw(self.empty.as_ptr()));
         }
     }
+}
+
+fn dispatch_jit<F: Frontend>(
+    context: *const (),
+    instruction: *const u8,
+    address: *const u8,
+) -> Result<FaultResult, FaultError> {
+    unsafe { &*context.cast::<Jit<'_, F>>() }.handle_fault(instruction, address)
+}
+
+fn dispatch_block<S>(
+    context: *const (),
+    instruction: *const u8,
+    address: *const u8,
+) -> Result<FaultResult, FaultError> {
+    unsafe { &*context.cast::<Block<S>>() }.handle_fault(instruction, address)
 }

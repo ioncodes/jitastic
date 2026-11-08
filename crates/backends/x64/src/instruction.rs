@@ -376,6 +376,7 @@ pub enum Instruction {
         destination: VirtualRegister,
         source: VirtualRegister,
         bits: u32,
+        destination_bits: u32,
     },
     CountLeadingZeros {
         destination: VirtualRegister,
@@ -965,7 +966,8 @@ impl fmt::Display for Instruction {
                 destination,
                 source,
                 bits,
-            } => write!(f, "{destination} = sext{bits} {source}"),
+                destination_bits,
+            } => write!(f, "{destination} = sext{bits}.{destination_bits} {source}"),
             Self::CountLeadingZeros {
                 destination,
                 source,

@@ -2,13 +2,12 @@ mod frontend;
 mod os;
 
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::Instant;
 
 use frontend::{BrainfuckFrontend, Context, TAPE_SIZE};
 use jit_gir::{MemoryRegion, SlotSet};
 use jit_rt::{DataMemory, Direct, Fastmem, MemoryAccess, MemoryAccessCallbacks};
-use x64::{Config, FaultResult, Jit};
+use x64::{Config, Jit};
 
 const HALF_TAPE_SIZE: usize = TAPE_SIZE as usize / 2;
 
@@ -53,23 +52,6 @@ const DEFAULT_PROGRAM: &[u8] = b"
 +.------------.>++++++[<+++++++++>-]<+.<.+++.------.--------.>>>++++[<++++++++>-
 ]<+.
 ";
-
-thread_local! {
-    static SIGNAL_POINTER: AtomicPtr<()> = const { AtomicPtr::new(ptr::null_mut()) };
-}
-
-fn handle_fault(instruction_address: *const u8, fault_address: *const u8) -> FaultResult {
-    let Ok(pointer) = SIGNAL_POINTER.try_with(|pointer| pointer.load(Ordering::Acquire)) else {
-        return FaultResult::NotOurs;
-    };
-
-    let Some(jit) = (unsafe { pointer.cast::<Jit<'_, BrainfuckFrontend>>().as_ref() }) else {
-        return FaultResult::NotOurs;
-    };
-
-    jit.handle_fault(instruction_address, fault_address)
-        .unwrap_or_else(|_| std::process::abort())
-}
 
 unsafe extern "C" fn read_tape(tape: *mut u8, address: u64, _size: u32) -> u64 {
     let tape = unsafe { &mut *tape.cast::<Tape>() };
@@ -123,8 +105,7 @@ fn main() {
     let started = Instant::now();
 
     if jit.frontend().end() != 0 {
-        SIGNAL_POINTER
-            .with(|pointer| jit.run(&memory, 0, &mut context, pointer))
+        jit.run(&memory, 0, &mut context)
             .unwrap_or_else(|error| panic!("{error}"));
     }
 

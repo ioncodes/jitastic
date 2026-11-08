@@ -1,39 +1,40 @@
 use std::cell::RefCell;
 
-use crate::{Frontend, Function, FunctionBuilder, GuestMem, Optimizations};
+use crate::{CodeDependency, Frontend, Function, FunctionBuilder, GuestMem, Optimizations};
 
 #[derive(Debug)]
 pub struct Block<'a, L> {
     pub function: &'a Function,
     pub instruction_count: usize,
     pub next: L,
-    pub pages: Vec<u64>,
+    pub dependencies: Vec<CodeDependency>,
 }
 
-struct PageRecorder<'a> {
+struct CodeRecorder<'a> {
     memory: &'a dyn GuestMem,
-    pages: RefCell<Vec<u64>>,
+    dependencies: RefCell<Vec<CodeDependency>>,
 }
 
-impl GuestMem for PageRecorder<'_> {
+impl GuestMem for CodeRecorder<'_> {
     fn read(&self, address: u64, buffer: &mut [u8]) -> bool {
-        if !self.memory.read(address, buffer) {
+        if buffer.is_empty() {
+            return self.memory.read(address, buffer);
+        }
+
+        if address.checked_add(buffer.len() as u64 - 1).is_none()
+            || !self.memory.read(address, buffer)
+        {
             return false;
         }
 
-        let last = address.wrapping_add(buffer.len().saturating_sub(1) as u64);
-
-        for address in [address, last] {
-            if let Some(page) = self.memory.page(address) {
-                self.pages.borrow_mut().push(page);
-            }
-        }
+        self.memory
+            .code_dependencies(address, buffer.len(), &mut self.dependencies.borrow_mut());
 
         true
     }
 
-    fn page(&self, address: u64) -> Option<u64> {
-        self.memory.page(address)
+    fn code_dependencies(&self, address: u64, length: usize, output: &mut Vec<CodeDependency>) {
+        self.memory.code_dependencies(address, length, output);
     }
 }
 
@@ -68,9 +69,9 @@ impl<F: Frontend> BlockBuilder<F> {
         self.builder.reset();
         self.frontend.begin_block(&mut self.builder, entry);
 
-        let memory = PageRecorder {
+        let memory = CodeRecorder {
             memory,
-            pages: RefCell::new(Vec::new()),
+            dependencies: RefCell::new(Vec::new()),
         };
         let mut at = entry;
         let mut instruction_count = 0;
@@ -123,15 +124,15 @@ impl<F: Frontend> BlockBuilder<F> {
         crate::verify(self.builder.function(), self.frontend.guest())
             .expect("frontend produced invalid GIR");
 
-        let mut pages = memory.pages.into_inner();
-        pages.sort_unstable();
-        pages.dedup();
+        let mut dependencies = memory.dependencies.into_inner();
+        dependencies.sort_unstable();
+        dependencies.dedup();
 
         Some(Block {
             function: self.builder.function(),
             instruction_count,
             next: at,
-            pages,
+            dependencies,
         })
     }
 }

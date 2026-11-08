@@ -37,7 +37,9 @@ mod windows {
         let instruction_address = record.ExceptionAddress.cast::<u8>().cast_const();
         let fault_address = record.ExceptionInformation[1] as *const u8;
 
-        match crate::handle_fault(instruction_address, fault_address) {
+        match x64::handle_fault(instruction_address, fault_address)
+            .unwrap_or_else(|_| std::process::abort())
+        {
             FaultResult::Handled => EXCEPTION_CONTINUE_EXECUTION,
             FaultResult::Redirect {
                 target,
@@ -97,7 +99,9 @@ mod linux {
         let instruction_address = context.uc_mcontext.gregs[libc::REG_RIP as usize] as *const u8;
         let fault_address = unsafe { (*info).si_addr() }.cast::<u8>().cast_const();
 
-        match crate::handle_fault(instruction_address, fault_address) {
+        match x64::handle_fault(instruction_address, fault_address)
+            .unwrap_or_else(|_| std::process::abort())
+        {
             FaultResult::Handled => {}
             FaultResult::Redirect {
                 target,

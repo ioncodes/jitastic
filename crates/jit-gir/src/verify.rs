@@ -1,8 +1,8 @@
 use std::fmt;
 
 use crate::{
-    Condition, FlagCondition, FloatCondition, Function, Guest, GuestLayout, HostFunctions,
-    Instruction, Opcode, SlotSet, Type,
+    Condition, FlagCondition, FloatCondition, Function, Guest, GuestLayout, Instruction, Opcode,
+    SlotSet, Type,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,6 +115,12 @@ fn check_instruction(
     for (operand, value) in instruction.operands(function).enumerate() {
         if value.is_none() || value.index() >= index {
             bail!("{opcode} operand {operand} is not defined before use");
+        }
+
+        if matches!(value, crate::Value::Flags(_))
+            && !function.instruction(value).opcode.supports_flags()
+        {
+            bail!("unsupported flag producer");
         }
 
         if !function.instruction(value).has_result() {
@@ -255,6 +261,15 @@ fn check_instruction(
 
             if !narrow.is_int() || !wide.is_int() || narrow.bits() >= wide.bits() {
                 bail!("{opcode} width mismatch");
+            }
+        }
+        Opcode::SextInReg => {
+            if !matches!(instruction.ty, Type::I32 | Type::I64)
+                || ty(0) != instruction.ty
+                || !matches!(instruction.imm, 8 | 16 | 32)
+                || instruction.imm >= instruction.ty.bits()
+            {
+                bail!("invalid in-register sign extension");
             }
         }
         Opcode::Clz => {

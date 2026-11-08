@@ -1411,10 +1411,20 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     _ => return Err(AssemblyError("invalid zero extension width".into())),
                 }
             }
-            Instruction::SignExtend { bits, .. } => {
+            Instruction::SignExtend {
+                bits,
+                destination_bits,
+                ..
+            } => {
                 let destination = register(1);
 
                 match bits {
+                    8 if destination_bits == 32 => {
+                        self.code.movsx(GPR32[destination], GPR8[destination])?
+                    }
+                    16 if destination_bits == 32 => {
+                        self.code.movsx(GPR32[destination], GPR16[destination])?
+                    }
                     8 => self.code.movsx(GPR64[destination], GPR8[destination])?,
                     16 => self.code.movsx(GPR64[destination], GPR16[destination])?,
                     32 => self.code.movsxd(GPR64[destination], GPR32[destination])?,

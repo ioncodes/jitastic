@@ -1,5 +1,8 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Optimizations {
+    pub fold_flags: bool,
+    pub packed_bits: bool,
+    pub common_subexpressions: bool,
     pub known_location: bool,
     pub reassociate: bool,
     pub fold_mask: bool,
@@ -10,6 +13,9 @@ pub struct Optimizations {
 
 impl Optimizations {
     pub const NONE: Self = Self {
+        fold_flags: false,
+        packed_bits: false,
+        common_subexpressions: false,
         known_location: false,
         reassociate: false,
         fold_mask: false,
@@ -19,6 +25,9 @@ impl Optimizations {
     };
 
     pub const INLINE: Self = Self {
+        fold_flags: true,
+        packed_bits: true,
+        common_subexpressions: true,
         known_location: true,
         reassociate: true,
         fold_mask: true,

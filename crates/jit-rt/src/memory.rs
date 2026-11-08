@@ -71,7 +71,7 @@ pub struct Fastmem<'a> {
 #[derive(Debug)]
 pub enum DataMemory<'a> {
     None,
-    Callbacks(&'a MemoryAccessCallbacks),
+    Callbacks(MemoryAccessCallbacks),
     Direct(Direct<'a>),
     Fastmem(Fastmem<'a>),
 }
