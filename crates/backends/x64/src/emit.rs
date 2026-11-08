@@ -3,7 +3,7 @@ use std::mem::offset_of;
 
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Encoder, IcedError};
-use jit_gir::Condition;
+use jit_gir::{Condition, FlagCondition};
 use jit_mir::{
     Allocation, Edit, Emitter, MachineFunction, PhysicalRegister, RegisterClass, RegisterSet,
     SpillSlot,
@@ -16,7 +16,8 @@ use crate::link::{
 };
 use crate::stub::direct_access;
 use crate::{
-    BinaryOperation, CallingConvention, Comparison, Instruction, PatchKind, PatchSite, Source,
+    BinaryOperation, CallingConvention, CarryOperation, Comparison, FlagValue, Instruction,
+    PatchKind, PatchSite, Predicate, Source,
 };
 
 pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 18] = [
@@ -338,18 +339,55 @@ fn fix_relative(bytes: &mut [u8], displacement: usize, target: usize) -> Result<
     Ok(())
 }
 
-const fn jump_code(condition: Condition) -> Code {
+#[derive(Clone, Copy)]
+enum HostCondition {
+    Equal,
+    NotEqual,
+    Below,
+    BelowOrEqual,
+    Above,
+    AboveOrEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+    Negative,
+    NotNegative,
+    Overflow,
+    NotOverflow,
+}
+
+const fn condition_code(condition: Condition) -> HostCondition {
     match condition {
-        Condition::Eq => Code::Je_rel32_64,
-        Condition::Ne => Code::Jne_rel32_64,
-        Condition::Ult => Code::Jb_rel32_64,
-        Condition::Ule => Code::Jbe_rel32_64,
-        Condition::Ugt => Code::Ja_rel32_64,
-        Condition::Uge => Code::Jae_rel32_64,
-        Condition::Slt => Code::Jl_rel32_64,
-        Condition::Sle => Code::Jle_rel32_64,
-        Condition::Sgt => Code::Jg_rel32_64,
-        Condition::Sge => Code::Jge_rel32_64,
+        Condition::Eq => HostCondition::Equal,
+        Condition::Ne => HostCondition::NotEqual,
+        Condition::Ult => HostCondition::Below,
+        Condition::Ule => HostCondition::BelowOrEqual,
+        Condition::Ugt => HostCondition::Above,
+        Condition::Uge => HostCondition::AboveOrEqual,
+        Condition::Slt => HostCondition::Less,
+        Condition::Sle => HostCondition::LessOrEqual,
+        Condition::Sgt => HostCondition::Greater,
+        Condition::Sge => HostCondition::GreaterOrEqual,
+    }
+}
+
+const fn jump_code(condition: HostCondition) -> Code {
+    match condition {
+        HostCondition::Equal => Code::Je_rel32_64,
+        HostCondition::NotEqual => Code::Jne_rel32_64,
+        HostCondition::Below => Code::Jb_rel32_64,
+        HostCondition::BelowOrEqual => Code::Jbe_rel32_64,
+        HostCondition::Above => Code::Ja_rel32_64,
+        HostCondition::AboveOrEqual => Code::Jae_rel32_64,
+        HostCondition::Less => Code::Jl_rel32_64,
+        HostCondition::LessOrEqual => Code::Jle_rel32_64,
+        HostCondition::Greater => Code::Jg_rel32_64,
+        HostCondition::GreaterOrEqual => Code::Jge_rel32_64,
+        HostCondition::Negative => Code::Js_rel32_64,
+        HostCondition::NotNegative => Code::Jns_rel32_64,
+        HostCondition::Overflow => Code::Jo_rel32_64,
+        HostCondition::NotOverflow => Code::Jno_rel32_64,
     }
 }
 
@@ -622,6 +660,12 @@ impl Assembler<'_, '_> {
         Ok(())
     }
 
+    fn capture_flags(&mut self, destination: usize) -> Result<(), AssemblyError> {
+        self.code.pushfq()?;
+        self.code.pop(GPR64[destination])?;
+        Ok(())
+    }
+
     fn compare(
         &mut self,
         comparison: &Comparison,
@@ -641,6 +685,78 @@ impl Assembler<'_, '_> {
             }
         });
 
+        Ok(())
+    }
+
+    fn predicate(
+        &mut self,
+        predicate: &Predicate,
+        registers: &[PhysicalRegister],
+    ) -> Result<HostCondition, AssemblyError> {
+        match *predicate {
+            Predicate::Compare(comparison) => {
+                self.compare(&comparison, registers)?;
+                Ok(condition_code(comparison.condition))
+            }
+            Predicate::Flags { value, condition } => {
+                if let FlagValue::Saved(_) = value {
+                    let flags = usize::from(registers[0].number());
+                    let bit = match condition {
+                        FlagCondition::Carry | FlagCondition::NotCarry => 0u32,
+                        FlagCondition::Zero | FlagCondition::NotZero => 6,
+                        FlagCondition::Negative | FlagCondition::NotNegative => 7,
+                        FlagCondition::Overflow | FlagCondition::NotOverflow => 11,
+                    };
+                    self.code.bt(GPR32[flags], bit)?;
+
+                    return Ok(match condition {
+                        FlagCondition::Zero
+                        | FlagCondition::Carry
+                        | FlagCondition::Negative
+                        | FlagCondition::Overflow => HostCondition::Below,
+                        FlagCondition::NotZero
+                        | FlagCondition::NotCarry
+                        | FlagCondition::NotNegative
+                        | FlagCondition::NotOverflow => HostCondition::AboveOrEqual,
+                    });
+                }
+
+                Ok(match condition {
+                    FlagCondition::Zero => HostCondition::Equal,
+                    FlagCondition::NotZero => HostCondition::NotEqual,
+                    FlagCondition::Carry => HostCondition::Below,
+                    FlagCondition::NotCarry => HostCondition::AboveOrEqual,
+                    FlagCondition::Negative => HostCondition::Negative,
+                    FlagCondition::NotNegative => HostCondition::NotNegative,
+                    FlagCondition::Overflow => HostCondition::Overflow,
+                    FlagCondition::NotOverflow => HostCondition::NotOverflow,
+                })
+            }
+        }
+    }
+
+    fn set_condition(
+        &mut self,
+        condition: HostCondition,
+        destination: usize,
+    ) -> Result<(), AssemblyError> {
+        match condition {
+            HostCondition::Equal => self.code.sete(GPR8[destination])?,
+            HostCondition::NotEqual => self.code.setne(GPR8[destination])?,
+            HostCondition::Below => self.code.setb(GPR8[destination])?,
+            HostCondition::BelowOrEqual => self.code.setbe(GPR8[destination])?,
+            HostCondition::Above => self.code.seta(GPR8[destination])?,
+            HostCondition::AboveOrEqual => self.code.setae(GPR8[destination])?,
+            HostCondition::Less => self.code.setl(GPR8[destination])?,
+            HostCondition::LessOrEqual => self.code.setle(GPR8[destination])?,
+            HostCondition::Greater => self.code.setg(GPR8[destination])?,
+            HostCondition::GreaterOrEqual => self.code.setge(GPR8[destination])?,
+            HostCondition::Negative => self.code.sets(GPR8[destination])?,
+            HostCondition::NotNegative => self.code.setns(GPR8[destination])?,
+            HostCondition::Overflow => self.code.seto(GPR8[destination])?,
+            HostCondition::NotOverflow => self.code.setno(GPR8[destination])?,
+        }
+        self.code.movzx(GPR32[destination], GPR8[destination])?;
         Ok(())
     }
 
@@ -966,6 +1082,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
             Instruction::Binary {
                 operation: BinaryOperation::And,
                 bits: 32 | 64,
+                output_flags: None,
                 right: Source::Immediate(immediate @ (0xff | 0xffff)),
                 ..
             } => {
@@ -980,10 +1097,12 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
             Instruction::Binary {
                 operation,
                 bits,
+                output_flags,
                 right: Source::Immediate(immediate),
                 ..
             } => {
-                let destination = register(registers.len() - 1);
+                let saved = matches!(output_flags, Some(FlagValue::Saved(_)));
+                let destination = register(0);
 
                 sized!(bits, "unsupported arithmetic width", |gpr| {
                     let destination = gpr[destination];
@@ -1011,12 +1130,25 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                         }
                     }
                 });
+
+                if output_flags.is_some() {
+                    if matches!(operation, BinaryOperation::Subtract) {
+                        self.code.cmc()?;
+                    }
+                    if saved {
+                        self.capture_flags(register(registers.len() - 1))?;
+                    }
+                }
             }
             Instruction::Binary {
-                operation, bits, ..
+                operation,
+                bits,
+                output_flags,
+                ..
             } => {
                 let right = register(1);
-                let destination = register(registers.len() - 1);
+                let saved = matches!(output_flags, Some(FlagValue::Saved(_)));
+                let destination = register(0);
 
                 sized!(bits, "unsupported arithmetic width", |gpr| {
                     let (destination, right) = (gpr[destination], gpr[right]);
@@ -1034,47 +1166,105 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                         BinaryOperation::RotateRight => self.code.ror(destination, cl)?,
                     }
                 });
+
+                if output_flags.is_some() {
+                    if matches!(operation, BinaryOperation::Subtract) {
+                        self.code.cmc()?;
+                    }
+                    if saved {
+                        self.capture_flags(register(registers.len() - 1))?;
+                    }
+                }
+            }
+            Instruction::Carry {
+                operation,
+                bits,
+                output_flags,
+                right,
+                ..
+            } => {
+                let saved = matches!(output_flags, Some(FlagValue::Saved(_)));
+                let carry = match right {
+                    Source::Immediate(_) => register(1),
+                    Source::Register(_) => register(2),
+                };
+                let destination = register(0);
+
+                self.code.bt(GPR32[carry], 0u32)?;
+
+                if matches!(operation, CarryOperation::Subtract) {
+                    self.code.cmc()?;
+                }
+
+                sized!(bits, "unsupported arithmetic width", |gpr| {
+                    let destination = gpr[destination];
+
+                    match (operation, right) {
+                        (CarryOperation::Add, Source::Immediate(immediate)) => {
+                            self.code.adc(destination, immediate)?;
+                        }
+                        (CarryOperation::Subtract, Source::Immediate(immediate)) => {
+                            self.code.sbb(destination, immediate)?;
+                        }
+                        (CarryOperation::Add, Source::Register(_)) => {
+                            self.code.adc(destination, gpr[register(1)])?;
+                        }
+                        (CarryOperation::Subtract, Source::Register(_)) => {
+                            self.code.sbb(destination, gpr[register(1)])?;
+                        }
+                    }
+                });
+
+                if output_flags.is_some() {
+                    if matches!(operation, CarryOperation::Subtract) {
+                        self.code.cmc()?;
+                    }
+                    if saved {
+                        self.capture_flags(register(registers.len() - 1))?;
+                    }
+                }
             }
             Instruction::Compare { comparison, .. } => {
                 self.compare(&comparison, registers)?;
-
                 let destination = register(registers.len() - 1);
-
-                match comparison.condition {
-                    Condition::Eq => self.code.sete(GPR8[destination])?,
-                    Condition::Ne => self.code.setne(GPR8[destination])?,
-                    Condition::Ult => self.code.setb(GPR8[destination])?,
-                    Condition::Ule => self.code.setbe(GPR8[destination])?,
-                    Condition::Ugt => self.code.seta(GPR8[destination])?,
-                    Condition::Uge => self.code.setae(GPR8[destination])?,
-                    Condition::Slt => self.code.setl(GPR8[destination])?,
-                    Condition::Sle => self.code.setle(GPR8[destination])?,
-                    Condition::Sgt => self.code.setg(GPR8[destination])?,
-                    Condition::Sge => self.code.setge(GPR8[destination])?,
-                }
-
-                self.code.movzx(GPR32[destination], GPR8[destination])?;
+                self.set_condition(condition_code(comparison.condition), destination)?;
+            }
+            Instruction::TestFlags {
+                flags, condition, ..
+            } => {
+                let condition = self.predicate(
+                    &Predicate::Flags {
+                        value: flags,
+                        condition,
+                    },
+                    registers,
+                )?;
+                self.set_condition(condition, register(registers.len() - 1))?;
             }
             Instruction::Select { condition, .. }
                 if registers
                     .last()
                     .is_some_and(|register| register.class() == RegisterClass::Float) =>
             {
-                self.compare(&condition, registers)?;
+                let condition = self.predicate(&condition, registers)?;
                 let mut code = CodeAssembler::new(64)?;
                 let mut done = code.create_label();
 
-                match condition.condition.inverted() {
-                    Condition::Eq => code.je(done)?,
-                    Condition::Ne => code.jne(done)?,
-                    Condition::Ult => code.jb(done)?,
-                    Condition::Ule => code.jbe(done)?,
-                    Condition::Ugt => code.ja(done)?,
-                    Condition::Uge => code.jae(done)?,
-                    Condition::Slt => code.jl(done)?,
-                    Condition::Sle => code.jle(done)?,
-                    Condition::Sgt => code.jg(done)?,
-                    Condition::Sge => code.jge(done)?,
+                match condition {
+                    HostCondition::Equal => code.jne(done)?,
+                    HostCondition::NotEqual => code.je(done)?,
+                    HostCondition::Below => code.jae(done)?,
+                    HostCondition::BelowOrEqual => code.ja(done)?,
+                    HostCondition::Above => code.jbe(done)?,
+                    HostCondition::AboveOrEqual => code.jb(done)?,
+                    HostCondition::Less => code.jge(done)?,
+                    HostCondition::LessOrEqual => code.jg(done)?,
+                    HostCondition::Greater => code.jle(done)?,
+                    HostCondition::GreaterOrEqual => code.jl(done)?,
+                    HostCondition::Negative => code.jns(done)?,
+                    HostCondition::NotNegative => code.js(done)?,
+                    HostCondition::Overflow => code.jno(done)?,
+                    HostCondition::NotOverflow => code.jo(done)?,
                 }
 
                 let on_true = XMM[register(registers.len() - 3)];
@@ -1087,7 +1277,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
             Instruction::Select {
                 bits, condition, ..
             } => {
-                self.compare(&condition, registers)?;
+                let condition = self.predicate(&condition, registers)?;
 
                 let on_true = register(registers.len() - 3);
                 let destination = register(registers.len() - 1);
@@ -1095,17 +1285,21 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 sized!(bits, "unsupported select width", |gpr| {
                     let (destination, on_true) = (gpr[destination], gpr[on_true]);
 
-                    match condition.condition {
-                        Condition::Eq => self.code.cmove(destination, on_true)?,
-                        Condition::Ne => self.code.cmovne(destination, on_true)?,
-                        Condition::Ult => self.code.cmovb(destination, on_true)?,
-                        Condition::Ule => self.code.cmovbe(destination, on_true)?,
-                        Condition::Ugt => self.code.cmova(destination, on_true)?,
-                        Condition::Uge => self.code.cmovae(destination, on_true)?,
-                        Condition::Slt => self.code.cmovl(destination, on_true)?,
-                        Condition::Sle => self.code.cmovle(destination, on_true)?,
-                        Condition::Sgt => self.code.cmovg(destination, on_true)?,
-                        Condition::Sge => self.code.cmovge(destination, on_true)?,
+                    match condition {
+                        HostCondition::Equal => self.code.cmove(destination, on_true)?,
+                        HostCondition::NotEqual => self.code.cmovne(destination, on_true)?,
+                        HostCondition::Below => self.code.cmovb(destination, on_true)?,
+                        HostCondition::BelowOrEqual => self.code.cmovbe(destination, on_true)?,
+                        HostCondition::Above => self.code.cmova(destination, on_true)?,
+                        HostCondition::AboveOrEqual => self.code.cmovae(destination, on_true)?,
+                        HostCondition::Less => self.code.cmovl(destination, on_true)?,
+                        HostCondition::LessOrEqual => self.code.cmovle(destination, on_true)?,
+                        HostCondition::Greater => self.code.cmovg(destination, on_true)?,
+                        HostCondition::GreaterOrEqual => self.code.cmovge(destination, on_true)?,
+                        HostCondition::Negative => self.code.cmovs(destination, on_true)?,
+                        HostCondition::NotNegative => self.code.cmovns(destination, on_true)?,
+                        HostCondition::Overflow => self.code.cmovo(destination, on_true)?,
+                        HostCondition::NotOverflow => self.code.cmovno(destination, on_true)?,
                     }
                 });
             }
@@ -1247,12 +1441,12 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 }
             }
             Instruction::ReturnIf { condition } => {
-                self.compare(&condition, registers)?;
-                self.jump_to_epilogue(jump_code(condition.condition))?;
+                let condition = self.predicate(&condition, registers)?;
+                self.jump_to_epilogue(jump_code(condition))?;
             }
             Instruction::JumpIf { condition, target } => {
-                self.compare(&condition, registers)?;
-                self.jump(jump_code(condition.condition), target)?;
+                let condition = self.predicate(&condition, registers)?;
+                self.jump(jump_code(condition), target)?;
             }
             Instruction::JumpIfMemory {
                 size,
@@ -1274,7 +1468,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     PatchKind::Compare,
                 )?;
                 self.insert_patch_point(offset, size, registers[0], PatchKind::Compare)?;
-                self.jump(jump_code(condition), target)?;
+                self.jump(jump_code(condition_code(condition)), target)?;
             }
             Instruction::Jump { target } => {
                 self.jump(Code::Jmp_rel32_64, target)?;

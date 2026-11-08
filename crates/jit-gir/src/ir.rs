@@ -55,6 +55,9 @@ pub enum Opcode {
     JumpIndirect,
     JumpReturn,
     PushReturn,
+    Iadc,
+    Isbc,
+    TestFlags,
 }
 
 impl Opcode {
@@ -108,6 +111,9 @@ impl Opcode {
             Opcode::JumpIndirect => "jump_indirect",
             Opcode::JumpReturn => "jump_return",
             Opcode::PushReturn => "push_return",
+            Opcode::Iadc => "iadc",
+            Opcode::Isbc => "isbc",
+            Opcode::TestFlags => "test_flags",
         }
     }
 
@@ -129,6 +135,9 @@ impl Opcode {
                     | Opcode::Clz
                     | Opcode::Icmp
                     | Opcode::Select
+                    | Opcode::Iadc
+                    | Opcode::Isbc
+                    | Opcode::TestFlags
             )
     }
 
@@ -156,10 +165,6 @@ impl Opcode {
 
     pub const fn is_call(self) -> bool {
         matches!(self, Opcode::Call | Opcode::CallIf)
-    }
-
-    pub const fn imm_is_value(self) -> bool {
-        matches!(self, Opcode::Select | Opcode::Fma | Opcode::Fms)
     }
 
     pub const fn converts(self, from: Type, to: Type) -> bool {
@@ -241,10 +246,9 @@ impl Opcode {
             | Opcode::ExitIf
             | Opcode::JumpIf
             | Opcode::JumpIndirect
-            | Opcode::JumpReturn => 1,
+            | Opcode::JumpReturn
+            | Opcode::TestFlags => 1,
             Opcode::Fcmp
-            | Opcode::Fma
-            | Opcode::Fms
             | Opcode::Fadd
             | Opcode::Fsub
             | Opcode::Fmul
@@ -265,6 +269,7 @@ impl Opcode {
             | Opcode::Select
             | Opcode::Store
             | Opcode::StoreHost => 2,
+            Opcode::Iadc | Opcode::Isbc | Opcode::Fma | Opcode::Fms => 3,
         }
     }
 
@@ -472,16 +477,69 @@ impl fmt::Display for Condition {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum FlagCondition {
+    Zero,
+    NotZero,
+    Carry,
+    NotCarry,
+    Negative,
+    NotNegative,
+    Overflow,
+    NotOverflow,
+}
+
+impl FlagCondition {
+    const ALL: [Self; 8] = [
+        Self::Zero,
+        Self::NotZero,
+        Self::Carry,
+        Self::NotCarry,
+        Self::Negative,
+        Self::NotNegative,
+        Self::Overflow,
+        Self::NotOverflow,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Zero => "zero",
+            Self::NotZero => "not_zero",
+            Self::Carry => "carry",
+            Self::NotCarry => "not_carry",
+            Self::Negative => "negative",
+            Self::NotNegative => "not_negative",
+            Self::Overflow => "overflow",
+            Self::NotOverflow => "not_overflow",
+        }
+    }
+}
+
+impl TryFrom<u32> for FlagCondition {
+    type Error = u32;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::ALL.get(value as usize).copied().ok_or(value)
+    }
+}
+
+impl fmt::Display for FlagCondition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.name())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct Instruction {
     pub opcode: Opcode,
     pub ty: Type,
-    pub args: [Value; 2],
+    pub args: [Value; 3],
     pub imm: u32,
 }
 
-const _: () = assert!(size_of::<Instruction>() == 16);
+const _: () = assert!(size_of::<Instruction>() == 32);
 
 impl Instruction {
     pub fn slot(&self) -> Slot {
@@ -492,8 +550,12 @@ impl Instruction {
         Condition::try_from(self.imm).expect("bad condition code")
     }
 
+    pub fn flag_cc(&self) -> FlagCondition {
+        FlagCondition::try_from(self.imm).expect("bad flag condition")
+    }
+
     pub fn select_cond(&self) -> Value {
-        Value(self.imm)
+        Value::Result(InstructionId(self.imm))
     }
 
     pub fn has_result(&self) -> bool {
@@ -501,7 +563,7 @@ impl Instruction {
     }
 
     pub fn operands<'a>(&'a self, function: &'a Function) -> impl Iterator<Item = Value> + 'a {
-        let third = self.opcode.imm_is_value().then_some(Value(self.imm));
+        let condition = (self.opcode == Opcode::Select).then(|| self.select_cond());
 
         let call_arguments = if self.opcode.is_call() {
             let call = &function.calls[self.imm as usize];
@@ -515,7 +577,7 @@ impl Instruction {
         let args = self.args[..self.opcode.num_args()].iter().copied();
         let call_arguments = call_arguments.iter().copied();
 
-        args.chain(third).chain(call_arguments)
+        args.chain(condition).chain(call_arguments)
     }
 }
 
@@ -574,12 +636,12 @@ impl Function {
         &self.instructions[value.index()]
     }
 
-    pub fn push(&mut self, opcode: Opcode, ty: Type, args: [Value; 2], imm: u32) -> Value {
+    pub fn push(&mut self, opcode: Opcode, ty: Type, args: [Value; 3], imm: u32) -> Value {
         let index = u32::try_from(self.instructions.len()).expect("too many instructions");
 
         assert_ne!(
             index,
-            Value::NONE.0,
+            u32::MAX,
             "instruction index reserved for Value::NONE"
         );
 
@@ -590,7 +652,7 @@ impl Function {
             imm,
         });
 
-        Value(index)
+        Value::Result(InstructionId(index))
     }
 
     pub fn push_const(&mut self, ty: Type, value: u64) -> Value {
@@ -605,7 +667,7 @@ impl Function {
             _ => value as u32,
         };
 
-        self.push(Opcode::Iconst, ty, [Value::NONE; 2], imm)
+        self.push(Opcode::Iconst, ty, [Value::NONE; 3], imm)
     }
 
     pub fn push_target(&mut self, target: u64) -> u32 {
@@ -670,10 +732,17 @@ impl Function {
     }
 
     pub fn value_type(&self, value: Value) -> Type {
-        self.instruction(value).ty
+        match value {
+            Value::Result(_) => self.instruction(value).ty,
+            Value::Flags(_) => Type::Flags,
+        }
     }
 
     pub fn const_value(&self, value: Value) -> Option<u64> {
+        let Value::Result(_) = value else {
+            return None;
+        };
+
         let instruction = self.instruction(value);
 
         if instruction.opcode != Opcode::Iconst {
@@ -708,7 +777,7 @@ impl Function {
         let Instruction {
             opcode,
             ty,
-            args: [a, b],
+            args: [a, b, c],
             imm,
         } = *instruction;
 
@@ -742,6 +811,9 @@ impl Function {
             | Opcode::Lshr
             | Opcode::Ashr
             | Opcode::Rotr => write!(out, " {a}, {b}"),
+            Opcode::Iadc | Opcode::Isbc | Opcode::Fma | Opcode::Fms => {
+                write!(out, " {a}, {b}, {c}")
+            }
             Opcode::Bitcast
             | Opcode::Fconvert
             | Opcode::Fsqrt
@@ -766,7 +838,10 @@ impl Function {
                 Err(value) => write!(out, " <invalid condition {value}>, {a}, {b}"),
             },
             Opcode::Bswap => write!(out, " .{imm} {a}"),
-            Opcode::Fma | Opcode::Fms => write!(out, " {a}, {b}, {}", Value(imm)),
+            Opcode::TestFlags => match FlagCondition::try_from(imm) {
+                Ok(condition) => write!(out, " {condition}, {a}"),
+                Err(value) => write!(out, " <invalid flag condition {value}>, {a}"),
+            },
             Opcode::Select => write!(out, " {}, {a}, {b}", instruction.select_cond()),
             Opcode::Load | Opcode::LoadHost => write!(out, ".{imm} [{a}]"),
             Opcode::Store | Opcode::StoreHost => write!(out, ".{imm} [{a}], {b}"),

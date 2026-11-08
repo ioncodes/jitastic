@@ -1,6 +1,9 @@
 use std::fmt;
 
-use crate::{Condition, Function, Guest, GuestLayout, Instruction, Opcode, SlotSet, Type};
+use crate::{
+    Condition, FlagCondition, FloatCondition, Function, Guest, GuestLayout, HostFunctions,
+    Instruction, Opcode, SlotSet, Type,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyError {
@@ -182,7 +185,7 @@ fn check_instruction(
             }
         }
         Opcode::Fcmp => {
-            if crate::FloatCondition::try_from(instruction.imm).is_err()
+            if FloatCondition::try_from(instruction.imm).is_err()
                 || instruction.ty != Type::Bool
                 || !ty(0).is_float()
                 || ty(0) != ty(1)
@@ -194,9 +197,13 @@ fn check_instruction(
             if !instruction.ty.is_float()
                 || ty(0) != instruction.ty
                 || ty(1) != instruction.ty
-                || function.value_type(crate::Value(instruction.imm)) != instruction.ty
+                || ty(2) != instruction.ty
             {
                 bail!("fma type mismatch");
+            }
+
+            if instruction.imm != 0 {
+                bail!("{opcode} has an unexpected immediate");
             }
         }
         Opcode::Bitcast
@@ -219,6 +226,19 @@ fn check_instruction(
                 || !instruction.ty.is_valid_access_size(instruction.imm)
             {
                 bail!("invalid byte swap width");
+            }
+        }
+        Opcode::Iadc | Opcode::Isbc => {
+            if !instruction.ty.is_int()
+                || ty(0) != instruction.ty
+                || ty(1) != instruction.ty
+                || ty(2) != Type::Bool
+            {
+                bail!("{opcode} type mismatch");
+            }
+
+            if instruction.imm != 0 {
+                bail!("{opcode} has an unexpected immediate");
             }
         }
         Opcode::Bnot => {
@@ -249,6 +269,15 @@ fn check_instruction(
 
             if instruction.ty != Type::Bool || !ty(0).is_int_or_bool() || ty(0) != ty(1) {
                 bail!("icmp type mismatch");
+            }
+        }
+        Opcode::TestFlags => {
+            if FlagCondition::try_from(instruction.imm).is_err() {
+                bail!("bad flag condition");
+            }
+
+            if instruction.ty != Type::Bool || ty(0) != Type::Flags {
+                bail!("test_flags type mismatch");
             }
         }
         Opcode::Select => {

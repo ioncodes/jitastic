@@ -1,6 +1,6 @@
 use std::fmt;
 
-use jit_gir::Condition;
+use jit_gir::{Condition, FlagCondition};
 use jit_mir::{MachineInstruction, Operand, PhysicalRegister, RegisterSet, VirtualRegister};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +88,36 @@ impl BinaryOperation {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum CarryOperation {
+    Add,
+    Subtract,
+}
+
+impl CarryOperation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Add => "adc",
+            Self::Subtract => "sbc",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlagValue {
+    Saved(VirtualRegister),
+    Native(VirtualRegister),
+}
+
+impl fmt::Display for FlagValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Saved(register) => register.fmt(f),
+            Self::Native(register) => write!(f, "flags({register})"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Register(VirtualRegister),
@@ -135,6 +165,43 @@ impl fmt::Display for Comparison {
         } = self;
 
         write!(f, "cmp{bits}.{condition} {left}, {right}")
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Predicate {
+    Compare(Comparison),
+    Flags {
+        value: FlagValue,
+        condition: FlagCondition,
+    },
+}
+
+impl Predicate {
+    fn operands(&self, visit: &mut impl FnMut(Operand)) -> usize {
+        match *self {
+            Self::Compare(comparison) => comparison.operands(visit),
+            Self::Flags {
+                value: FlagValue::Saved(register),
+                ..
+            } => {
+                visit(Operand::Use(register));
+                1
+            }
+            Self::Flags {
+                value: FlagValue::Native(_),
+                ..
+            } => 0,
+        }
+    }
+}
+
+impl fmt::Display for Predicate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Compare(comparison) => comparison.fmt(f),
+            Self::Flags { value, condition } => write!(f, "{value}.{condition}"),
+        }
     }
 }
 
@@ -224,17 +291,32 @@ pub enum Instruction {
         operation: BinaryOperation,
         bits: u32,
         destination: VirtualRegister,
+        output_flags: Option<FlagValue>,
         left: VirtualRegister,
         right: Source,
+    },
+    Carry {
+        operation: CarryOperation,
+        bits: u32,
+        destination: VirtualRegister,
+        output_flags: Option<FlagValue>,
+        left: VirtualRegister,
+        right: Source,
+        carry: VirtualRegister,
     },
     Compare {
         comparison: Comparison,
         destination: VirtualRegister,
     },
+    TestFlags {
+        flags: FlagValue,
+        condition: FlagCondition,
+        destination: VirtualRegister,
+    },
     Select {
         bits: u32,
         destination: VirtualRegister,
-        condition: Comparison,
+        condition: Predicate,
         on_true: VirtualRegister,
         on_false: VirtualRegister,
     },
@@ -303,11 +385,11 @@ pub enum Instruction {
         convention: CallingConvention,
     },
     ReturnIf {
-        condition: Comparison,
+        condition: Predicate,
     },
     Return,
     JumpIf {
-        condition: Comparison,
+        condition: Predicate,
         target: u64,
     },
     JumpIfMemory {
@@ -331,6 +413,51 @@ pub enum Instruction {
         address: u64,
         scratch: VirtualRegister,
     },
+}
+
+impl Instruction {
+    pub(crate) fn flags_use(&self) -> Option<FlagValue> {
+        match *self {
+            Self::TestFlags { flags: value, .. }
+            | Self::Select {
+                condition: Predicate::Flags { value, .. },
+                ..
+            }
+            | Self::ReturnIf {
+                condition: Predicate::Flags { value, .. },
+            }
+            | Self::JumpIf {
+                condition: Predicate::Flags { value, .. },
+                ..
+            } => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn preserves_flags(&self) -> bool {
+        matches!(
+            self,
+            Self::Constant { .. }
+                | Self::ContextAddress { .. }
+                | Self::LoadContext { .. }
+                | Self::StoreContext { .. }
+                | Self::ReadPinned { .. }
+                | Self::WritePinned { .. }
+                | Self::FlushPinned { .. }
+                | Self::ReloadPinned { .. }
+                | Self::TestFlags {
+                    flags: FlagValue::Native(_),
+                    ..
+                }
+                | Self::Select {
+                    condition: Predicate::Flags {
+                        value: FlagValue::Native(_),
+                        ..
+                    },
+                    ..
+                }
+        )
+    }
 }
 
 impl MachineInstruction for Instruction {
@@ -412,6 +539,7 @@ impl MachineInstruction for Instruction {
             Self::Binary {
                 operation,
                 destination,
+                output_flags,
                 left,
                 right,
                 ..
@@ -431,12 +559,48 @@ impl MachineInstruction for Instruction {
                     register: destination,
                     input: 0,
                 });
+
+                if let Some(FlagValue::Saved(output_flags)) = output_flags {
+                    visit(Operand::Definition(output_flags));
+                }
+            }
+            Self::Carry {
+                destination,
+                output_flags,
+                left,
+                right,
+                carry,
+                ..
+            } => {
+                visit(Operand::Use(left));
+
+                if let Source::Register(right) = right {
+                    visit(Operand::Use(right));
+                }
+
+                visit(Operand::Use(carry));
+                visit(Operand::Reuse {
+                    register: destination,
+                    input: 0,
+                });
+
+                if let Some(FlagValue::Saved(output_flags)) = output_flags {
+                    visit(Operand::Definition(output_flags));
+                }
             }
             Self::Compare {
                 comparison,
                 destination,
             } => {
                 comparison.operands(&mut visit);
+                visit(Operand::Definition(destination));
+            }
+            Self::TestFlags {
+                flags, destination, ..
+            } => {
+                if let FlagValue::Saved(flags) = flags {
+                    visit(Operand::Use(flags));
+                }
                 visit(Operand::Definition(destination));
             }
             Self::Select {
@@ -682,17 +846,44 @@ impl fmt::Display for Instruction {
                 operation,
                 bits,
                 destination,
+                output_flags,
                 left,
                 right,
-            } => write!(
-                f,
-                "{destination} = {}{bits} {left}, {right}",
-                operation.name()
-            ),
+            } => {
+                write!(f, "{destination}")?;
+
+                if let Some(output_flags) = output_flags {
+                    write!(f, ", {output_flags}")?;
+                }
+
+                write!(f, " = {}{bits} {left}, {right}", operation.name())
+            }
+            Self::Carry {
+                operation,
+                bits,
+                destination,
+                output_flags,
+                left,
+                right,
+                carry,
+            } => {
+                write!(f, "{destination}")?;
+
+                if let Some(output_flags) = output_flags {
+                    write!(f, ", {output_flags}")?;
+                }
+
+                write!(f, " = {}{bits} {left}, {right}, {carry}", operation.name())
+            }
             Self::Compare {
                 comparison,
                 destination,
             } => write!(f, "{destination} = set {comparison}"),
+            Self::TestFlags {
+                flags,
+                condition,
+                destination,
+            } => write!(f, "{destination} = test_flags {condition}, {flags}"),
             Self::Select {
                 bits,
                 destination,

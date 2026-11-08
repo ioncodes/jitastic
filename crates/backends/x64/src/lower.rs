@@ -1,13 +1,15 @@
 use std::fmt;
 
 use jit_gir::{
-    Condition, Effects, Endian, Function, Guest, InstructionId, Opcode, Optimizations, Type, Value,
+    Condition, Effects, Endian, FlagCondition, Function, Guest, InstructionId, Opcode,
+    Optimizations, Type, Value,
 };
 use jit_mir::{MachineFunction, RegisterClass, VirtualRegister};
 use jit_rt::MemoryAccess;
 
 use crate::{
-    BinaryOperation, CallingConvention, Comparison, ContextSlot, Instruction, PinnedField, Source,
+    BinaryOperation, CallingConvention, CarryOperation, Comparison, ContextSlot, FlagValue,
+    Instruction, PinnedField, Predicate, Source,
 };
 
 extern "C" fn multiply_add_single<const SUBTRACT: bool>(left: u32, right: u32, addend: u32) -> u32 {
@@ -52,6 +54,12 @@ impl fmt::Display for LowerError {
 
 impl std::error::Error for LowerError {}
 
+#[derive(Clone, Copy, Default)]
+struct Outputs {
+    result: Option<VirtualRegister>,
+    flags: Option<VirtualRegister>,
+}
+
 pub struct Lowerer {
     convention: CallingConvention,
     access: MemoryAccess,
@@ -60,7 +68,7 @@ pub struct Lowerer {
     pinned: Vec<PinnedField>,
     slot_pins: Vec<Option<PinnedField>>,
     function: MachineFunction<Instruction>,
-    values: Vec<Option<VirtualRegister>>,
+    values: Vec<Outputs>,
     live: Vec<bool>,
     last_use: Vec<usize>,
     current: usize,
@@ -135,7 +143,8 @@ impl Lowerer {
 
         self.function.clear();
         self.values.clear();
-        self.values.resize(function.instructions.len(), None);
+        self.values
+            .resize(function.instructions.len(), Outputs::default());
         self.live.clear();
         self.live
             .resize(function.instructions.len(), !self.optimizations.dead_code);
@@ -179,6 +188,23 @@ impl Lowerer {
             }
         }
 
+        for (index, instruction) in function.instructions.iter().enumerate() {
+            if !self.live[index] {
+                continue;
+            }
+
+            for operand in instruction.operands(function) {
+                let Value::Flags(_) = operand else {
+                    continue;
+                };
+
+                if self.values[operand.index()].flags.is_none() {
+                    let register = self.new_register();
+                    self.values[operand.index()].flags = Some(register);
+                }
+            }
+        }
+
         self.lower_inner(function, guest)
             .inspect_err(|_| self.function.clear())?;
 
@@ -201,8 +227,18 @@ impl Lowerer {
             return Err(self.error(format!("{value} is not defined before use")));
         }
 
-        if let Some(register) = self.values[value.index()] {
+        let outputs = self.values[value.index()];
+        let register = match value {
+            Value::Result(_) => outputs.result,
+            Value::Flags(_) => outputs.flags,
+        };
+
+        if let Some(register) = register {
             return Ok(register);
+        }
+
+        if matches!(value, Value::Flags(_)) {
+            return Err(self.error("flags result is not defined"));
         }
 
         let instruction = &function.instructions[value.index()];
@@ -254,7 +290,7 @@ impl Lowerer {
         };
 
         self.push(function, value.index(), lowered);
-        self.values[value.index()] = Some(destination);
+        self.values[value.index()].result = Some(destination);
 
         Ok(destination)
     }
@@ -272,7 +308,7 @@ impl Lowerer {
 
             if !pinned
                 || !self.live[earlier]
-                || self.values[earlier].is_some()
+                || self.values[earlier].result.is_some()
                 || self.last_use[earlier] <= index
             {
                 continue;
@@ -284,7 +320,7 @@ impl Lowerer {
                 earlier,
                 Instruction::ReadPinned { destination, field },
             );
-            self.values[earlier] = Some(destination);
+            self.values[earlier].result = Some(destination);
         }
     }
 
@@ -358,7 +394,7 @@ impl Lowerer {
         function: &Function,
         instruction: &jit_gir::Instruction,
     ) -> Result<Comparison, LowerError> {
-        let [a, b] = instruction.args;
+        let [a, b, _] = instruction.args;
         let bits = self.bits(self.value_type(function, a)?)?;
 
         let swap = function.const_value(a).is_some() && function.const_value(b).is_none();
@@ -377,7 +413,7 @@ impl Lowerer {
         })
     }
 
-    fn condition(&mut self, function: &Function, value: Value) -> Result<Comparison, LowerError> {
+    fn condition(&mut self, function: &Function, value: Value) -> Result<Predicate, LowerError> {
         if self.value_type(function, value)? != Type::Bool {
             return Err(self.error("condition must be boolean"));
         }
@@ -385,27 +421,29 @@ impl Lowerer {
         let instruction = &function.instructions[value.index()];
 
         if instruction.opcode == Opcode::Icmp && value.index() < self.current {
-            return self.comparison(function, instruction);
+            return self
+                .comparison(function, instruction)
+                .map(Predicate::Compare);
         }
 
-        Ok(Comparison {
+        Ok(Predicate::Compare(Comparison {
             condition: Condition::Ne,
             bits: 32,
             left: self.register(function, value)?,
             right: Source::Immediate(0),
-        })
+        }))
     }
 
     fn value_type(&self, function: &Function, value: Value) -> Result<Type, LowerError> {
         match function.instructions.get(value.index()) {
-            Some(definition) => Ok(definition.ty),
+            Some(_) => Ok(function.value_type(value)),
             None => Err(self.error(format!("invalid value {value}"))),
         }
     }
 
     fn bits(&self, ty: Type) -> Result<u32, LowerError> {
         match ty {
-            Type::Bool | Type::I32 | Type::F32 => Ok(32),
+            Type::Bool | Type::I32 | Type::F32 | Type::Flags => Ok(32),
             Type::I64 | Type::F64 => Ok(64),
             _ => Err(self.error(format!("unsupported type {ty}"))),
         }
@@ -452,7 +490,7 @@ impl Lowerer {
                 None
             };
 
-            let [a, b] = instruction.args;
+            let [a, b, c] = instruction.args;
 
             let lowered = match instruction.opcode {
                 Opcode::Iconst => {
@@ -554,12 +592,10 @@ impl Lowerer {
                     })
                 }
                 Opcode::Fma | Opcode::Fms => {
-                    let addend = Value(instruction.imm);
-
                     if !instruction.ty.is_float()
                         || self.value_type(function, a)? != instruction.ty
                         || self.value_type(function, b)? != instruction.ty
-                        || self.value_type(function, addend)? != instruction.ty
+                        || self.value_type(function, c)? != instruction.ty
                     {
                         return Err(self.error("fma type mismatch"));
                     }
@@ -572,7 +608,7 @@ impl Lowerer {
                         };
                         let mut arguments = Vec::with_capacity(3);
 
-                        for value in [a, b, addend] {
+                        for value in [a, b, c] {
                             let source = self.register(function, value)?;
                             let destination = self.new_register();
                             self.function.instructions.push(Instruction::FloatUnary {
@@ -618,7 +654,7 @@ impl Lowerer {
                             destination: result.expect("typed instructions have a result"),
                             left: self.register(function, a)?,
                             right: self.register(function, b)?,
-                            addend: self.register(function, addend)?,
+                            addend: self.register(function, c)?,
                             bits: instruction.ty.bits(),
                         })
                     }
@@ -672,7 +708,7 @@ impl Lowerer {
                     let left_type = self.value_type(function, a)?;
                     let right_type = self.value_type(function, b)?;
 
-                    if !instruction.ty.is_int_or_bool()
+                    if !left_type.is_int_or_bool()
                         || left_type != instruction.ty
                         || right_type != instruction.ty
                     {
@@ -711,6 +747,7 @@ impl Lowerer {
                         operation,
                         bits,
                         destination: result.expect("typed instructions have a result"),
+                        output_flags: self.values[index].flags.map(FlagValue::Saved),
                         left: self.register(function, a)?,
                         right,
                     })
@@ -740,6 +777,7 @@ impl Lowerer {
                         operation: BinaryOperation::Xor,
                         bits,
                         destination: result.expect("typed instructions have a result"),
+                        output_flags: None,
                         left: self.register(function, a)?,
                         right: Source::Immediate(-1),
                     })
@@ -790,12 +828,38 @@ impl Lowerer {
                         bits: self.bits(instruction.ty)?,
                     })
                 }
+                Opcode::Iadc | Opcode::Isbc => {
+                    if !instruction.ty.is_int()
+                        || self.value_type(function, a)? != instruction.ty
+                        || self.value_type(function, b)? != instruction.ty
+                        || self.value_type(function, c)? != Type::Bool
+                    {
+                        return Err(self.error("carry operand type mismatch"));
+                    }
+
+                    let operation = match instruction.opcode {
+                        Opcode::Iadc => CarryOperation::Add,
+                        Opcode::Isbc => CarryOperation::Subtract,
+                        _ => unreachable!(),
+                    };
+                    let bits = self.bits(instruction.ty)?;
+
+                    Some(Instruction::Carry {
+                        operation,
+                        bits,
+                        destination: result.expect("typed instructions have a result"),
+                        output_flags: self.values[index].flags.map(FlagValue::Saved),
+                        left: self.register(function, a)?,
+                        right: self.source(function, b, bits)?,
+                        carry: self.register(function, c)?,
+                    })
+                }
                 Opcode::Icmp => {
                     let left_type = self.value_type(function, a)?;
                     let right_type = self.value_type(function, b)?;
 
-                    if instruction.ty != Type::Bool
-                        || !left_type.is_int_or_bool()
+                    if !left_type.is_int_or_bool()
+                        || instruction.ty != Type::Bool
                         || left_type != right_type
                     {
                         return Err(self.error("comparison type mismatch"));
@@ -816,6 +880,21 @@ impl Lowerer {
                     }
 
                     None
+                }
+                Opcode::TestFlags => {
+                    if instruction.ty != Type::Bool || self.value_type(function, a)? != Type::Flags
+                    {
+                        return Err(self.error("test_flags type mismatch"));
+                    }
+
+                    let condition = FlagCondition::try_from(instruction.imm)
+                        .map_err(|_| self.error("invalid flag condition"))?;
+
+                    Some(Instruction::TestFlags {
+                        flags: FlagValue::Saved(self.register(function, a)?),
+                        condition,
+                        destination: result.expect("typed instructions have a result"),
+                    })
                 }
                 Opcode::Select => {
                     if self.value_type(function, a)? != instruction.ty
@@ -1105,7 +1184,7 @@ impl Lowerer {
                 }
             };
 
-            self.values[index] = result;
+            self.values[index].result = result;
 
             if let Some(lowered) = lowered {
                 self.push(function, index, lowered);

@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use crate::ir::sign_extend;
 use crate::{
-    Call, Condition, Effects, Function, Guest, GuestLayout, GuestMemory, HostFunctionId,
-    HostFunctions, InstructionId, Location, Opcode, Optimizations, Simplified, Slot, SlotSet, Type,
-    Value,
+    Call, Condition, Effects, FlagCondition, Function, Guest, GuestLayout, GuestMemory,
+    HostFunctionId, HostFunctions, InstructionId, Location, Opcode, Optimizations, Simplified,
+    Slot, SlotSet, Type, Value,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -140,7 +140,7 @@ impl FunctionBuilder {
         let ty = self.layout.slot(slot).ty;
         let value = self
             .function
-            .push(Opcode::GetState, ty, [Value::NONE; 2], slot.0.into());
+            .push(Opcode::GetState, ty, [Value::NONE; 3], slot.0.into());
 
         self.cache[slot.index()] = Some(value);
         value
@@ -176,8 +176,12 @@ impl FunctionBuilder {
             ..
         } = *cached;
 
-        self.function
-            .push(Opcode::Store, Type::Void, [address, value], size);
+        self.function.push(
+            Opcode::Store,
+            Type::Void,
+            [address, value, Value::NONE],
+            size,
+        );
     }
 
     fn write_back(&mut self, jumping: bool) {
@@ -201,7 +205,7 @@ impl FunctionBuilder {
             self.function.push(
                 Opcode::SetState,
                 Type::Void,
-                [value, Value::NONE],
+                [value, Value::NONE, Value::NONE],
                 slot.0.into(),
             );
         }
@@ -238,7 +242,7 @@ impl FunctionBuilder {
         }
 
         self.function
-            .push(Opcode::Bswap, ty, [value, Value::NONE], size)
+            .push(Opcode::Bswap, ty, [value, Value::NONE, Value::NONE], size)
     }
 
     pub fn binary(&mut self, opcode: Opcode, a: Value, b: Value) -> Value {
@@ -257,7 +261,7 @@ impl FunctionBuilder {
             Simplified::Const(value) => self.iconst(ty, value),
             Simplified::Operands(a, b) => match self.fold(opcode, ty, a, b) {
                 Some(value) => value,
-                None => self.function.push(opcode, ty, [a, b], 0),
+                None => self.function.push(opcode, ty, [a, b, Value::NONE], 0),
             },
         }
     }
@@ -266,8 +270,12 @@ impl FunctionBuilder {
         let ty = self.function.value_type(a);
         assert!(ty.is_float(), "unsupported floating point type");
         assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
-        self.function
-            .push(Opcode::Fcmp, Type::Bool, [a, b], condition as u32)
+        self.function.push(
+            Opcode::Fcmp,
+            Type::Bool,
+            [a, b, Value::NONE],
+            condition as u32,
+        )
     }
 
     pub fn multiply_add(&mut self, opcode: Opcode, a: Value, b: Value, addend: Value) -> Value {
@@ -276,7 +284,7 @@ impl FunctionBuilder {
         assert!(ty.is_float(), "unsupported floating point type");
         assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
         assert_eq!(ty, self.function.value_type(addend), "addend type mismatch");
-        self.function.push(opcode, ty, [a, b], addend.0)
+        self.function.push(opcode, ty, [a, b, addend], 0)
     }
 
     pub fn float_unary(&mut self, opcode: Opcode, ty: Type, source: Value) -> Value {
@@ -285,7 +293,8 @@ impl FunctionBuilder {
             opcode.converts(from, ty),
             "invalid floating point unary operation"
         );
-        self.function.push(opcode, ty, [source, Value::NONE], 0)
+        self.function
+            .push(opcode, ty, [source, Value::NONE, Value::NONE], 0)
     }
 
     pub fn float_binary(&mut self, opcode: Opcode, a: Value, b: Value) -> Value {
@@ -296,7 +305,50 @@ impl FunctionBuilder {
         let ty = self.function.value_type(a);
         assert!(ty.is_float(), "unsupported floating point type");
         assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
-        self.function.push(opcode, ty, [a, b], 0)
+        self.function.push(opcode, ty, [a, b, Value::NONE], 0)
+    }
+
+    pub fn binary_flags(&mut self, opcode: Opcode, a: Value, b: Value) -> (Value, Value) {
+        assert!(opcode.is_binary(), "expected binary opcode");
+
+        let ty = self.function.value_type(a);
+        assert!(ty.is_int(), "expected integer operands");
+        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+
+        let result = self.function.push(opcode, ty, [a, b, Value::NONE], 0);
+
+        (result, Value::Flags(result.into()))
+    }
+
+    pub fn ternary(&mut self, opcode: Opcode, a: Value, b: Value, carry: Value) -> Value {
+        assert!(
+            matches!(opcode, Opcode::Iadc | Opcode::Isbc),
+            "expected carry opcode"
+        );
+
+        let ty = self.function.value_type(a);
+
+        assert!(ty.is_int(), "expected integer operands");
+        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+        assert_eq!(
+            self.function.value_type(carry),
+            Type::Bool,
+            "expected boolean carry"
+        );
+
+        self.function.push(opcode, ty, [a, b, carry], 0)
+    }
+
+    pub fn ternary_flags(
+        &mut self,
+        opcode: Opcode,
+        a: Value,
+        b: Value,
+        carry: Value,
+    ) -> (Value, Value) {
+        let result = self.ternary(opcode, a, b, carry);
+
+        (result, Value::Flags(result.into()))
     }
 
     fn fold(&mut self, opcode: Opcode, ty: Type, a: Value, b: Value) -> Option<Value> {
@@ -378,6 +430,14 @@ impl FunctionBuilder {
         self.binary(Opcode::Imul, a, b)
     }
 
+    pub fn iadc(&mut self, a: Value, b: Value, carry: Value) -> Value {
+        self.ternary(Opcode::Iadc, a, b, carry)
+    }
+
+    pub fn isbc(&mut self, a: Value, b: Value, carry: Value) -> Value {
+        self.ternary(Opcode::Isbc, a, b, carry)
+    }
+
     pub fn band(&mut self, a: Value, b: Value) -> Value {
         self.binary(Opcode::Band, a, b)
     }
@@ -415,7 +475,8 @@ impl FunctionBuilder {
             return self.iconst(ty, !value);
         }
 
-        self.function.push(Opcode::Bnot, ty, [a, Value::NONE], 0)
+        self.function
+            .push(Opcode::Bnot, ty, [a, Value::NONE, Value::NONE], 0)
     }
 
     fn convert(&mut self, opcode: Opcode, ty: Type, a: Value) -> Value {
@@ -440,7 +501,8 @@ impl FunctionBuilder {
             return self.iconst(ty, value);
         }
 
-        self.function.push(opcode, ty, [a, Value::NONE], 0)
+        self.function
+            .push(opcode, ty, [a, Value::NONE, Value::NONE], 0)
     }
 
     pub fn zext(&mut self, ty: Type, a: Value) -> Value {
@@ -467,7 +529,8 @@ impl FunctionBuilder {
             );
         }
 
-        self.function.push(Opcode::Clz, ty, [a, Value::NONE], 0)
+        self.function
+            .push(Opcode::Clz, ty, [a, Value::NONE, Value::NONE], 0)
     }
 
     pub fn icmp(&mut self, condition: Condition, a: Value, b: Value) -> Value {
@@ -480,8 +543,27 @@ impl FunctionBuilder {
             return self.bconst(condition.eval(x, y, ty.bits()));
         }
 
-        self.function
-            .push(Opcode::Icmp, Type::Bool, [a, b], condition as u32)
+        self.function.push(
+            Opcode::Icmp,
+            Type::Bool,
+            [a, b, Value::NONE],
+            condition as u32,
+        )
+    }
+
+    pub fn test_flags(&mut self, flags: Value, condition: FlagCondition) -> Value {
+        assert_eq!(
+            self.function.value_type(flags),
+            Type::Flags,
+            "expected flags"
+        );
+
+        self.function.push(
+            Opcode::TestFlags,
+            Type::Bool,
+            [flags, Value::NONE, Value::NONE],
+            condition as u32,
+        )
     }
 
     pub fn select(&mut self, condition: Value, a: Value, b: Value) -> Value {
@@ -502,7 +584,12 @@ impl FunctionBuilder {
             None => {}
         }
 
-        self.function.push(Opcode::Select, ty, [a, b], condition.0)
+        self.function.push(
+            Opcode::Select,
+            ty,
+            [a, b, Value::NONE],
+            InstructionId::from(condition).0,
+        )
     }
 
     fn mask_address(&mut self, address: Value) -> Value {
@@ -551,7 +638,7 @@ impl FunctionBuilder {
 
         let value = self
             .function
-            .push(Opcode::Load, ty, [address, Value::NONE], size);
+            .push(Opcode::Load, ty, [address, Value::NONE, Value::NONE], size);
 
         if self.optimizations.forward_stores {
             self.cached = Some(CachedAccess {
@@ -578,8 +665,12 @@ impl FunctionBuilder {
         let address = self.mask_address(address);
 
         if !self.optimizations.forward_stores {
-            self.function
-                .push(Opcode::Store, Type::Void, [address, value], size);
+            self.function.push(
+                Opcode::Store,
+                Type::Void,
+                [address, value, Value::NONE],
+                size,
+            );
             return;
         }
 
@@ -608,8 +699,12 @@ impl FunctionBuilder {
         );
         self.flush_memory();
         self.cached = None;
-        self.function
-            .push(Opcode::LoadHost, ty, [address, Value::NONE], size)
+        self.function.push(
+            Opcode::LoadHost,
+            ty,
+            [address, Value::NONE, Value::NONE],
+            size,
+        )
     }
 
     pub fn store_host(&mut self, size: u32, address: Value, value: Value) {
@@ -625,8 +720,12 @@ impl FunctionBuilder {
         );
         self.flush_memory();
         self.cached = None;
-        self.function
-            .push(Opcode::StoreHost, Type::Void, [address, value], size);
+        self.function.push(
+            Opcode::StoreHost,
+            Type::Void,
+            [address, value, Value::NONE],
+            size,
+        );
     }
 
     pub fn call(&mut self, function: HostFunctionId, arguments: &[Value]) -> Option<Value> {
@@ -708,7 +807,7 @@ impl FunctionBuilder {
                 Opcode::Call
             },
             return_type,
-            [condition.unwrap_or(Value::NONE), Value::NONE],
+            [condition.unwrap_or(Value::NONE), Value::NONE, Value::NONE],
             index,
         );
 
@@ -731,14 +830,18 @@ impl FunctionBuilder {
         }
 
         self.write_back(false);
-        self.function
-            .push(Opcode::ExitIf, Type::Void, [condition, Value::NONE], 0);
+        self.function.push(
+            Opcode::ExitIf,
+            Type::Void,
+            [condition, Value::NONE, Value::NONE],
+            0,
+        );
     }
 
     pub fn exit(&mut self) {
         self.write_back(false);
         self.function
-            .push(Opcode::Exit, Type::Void, [Value::NONE; 2], 0);
+            .push(Opcode::Exit, Type::Void, [Value::NONE; 3], 0);
     }
 
     pub fn jump(&mut self, target: impl Location) {
@@ -746,7 +849,7 @@ impl FunctionBuilder {
 
         let index = self.function.push_target(target.key());
         self.function
-            .push(Opcode::Jump, Type::Void, [Value::NONE; 2], index);
+            .push(Opcode::Jump, Type::Void, [Value::NONE; 3], index);
     }
 
     pub fn jump_if(&mut self, condition: Value, target: impl Location) {
@@ -763,8 +866,12 @@ impl FunctionBuilder {
         self.write_back(true);
 
         let index = self.function.push_target(target.key());
-        self.function
-            .push(Opcode::JumpIf, Type::Void, [condition, Value::NONE], index);
+        self.function.push(
+            Opcode::JumpIf,
+            Type::Void,
+            [condition, Value::NONE, Value::NONE],
+            index,
+        );
     }
 
     pub fn branch(&mut self, condition: Value, taken: impl Location, fallthrough: impl Location) {
@@ -782,7 +889,7 @@ impl FunctionBuilder {
 
         self.write_back(true);
         self.function
-            .push(opcode, Type::Void, [target, Value::NONE], 0);
+            .push(opcode, Type::Void, [target, Value::NONE, Value::NONE], 0);
     }
 
     pub fn jump_indirect(&mut self, target: Value) {
@@ -796,6 +903,6 @@ impl FunctionBuilder {
     pub fn push_return(&mut self, target: impl Location) {
         let index = self.function.push_target(target.key());
         self.function
-            .push(Opcode::PushReturn, Type::Void, [Value::NONE; 2], index);
+            .push(Opcode::PushReturn, Type::Void, [Value::NONE; 3], index);
     }
 }

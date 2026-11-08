@@ -39,10 +39,13 @@ impl<'a> Rewriter<'a> {
             "{value} was dropped by an earlier rewrite"
         );
 
-        mapped
+        match value {
+            Value::Result(_) => mapped,
+            Value::Flags(_) => Value::Flags(mapped.into()),
+        }
     }
 
-    pub fn mapped_args(&self, index: usize) -> [Value; 2] {
+    pub fn mapped_args(&self, index: usize) -> [Value; 3] {
         let instruction = &self.source.instructions[index];
         let mut args = instruction.args;
 
@@ -59,12 +62,12 @@ impl<'a> Rewriter<'a> {
         self.copy_with_args(index, args)
     }
 
-    pub fn copy_with_args(&mut self, index: usize, args: [Value; 2]) -> Value {
+    pub fn copy_with_args(&mut self, index: usize, args: [Value; 3]) -> Value {
         let source = self.source;
         let instruction = source.instructions[index];
 
         let imm = match instruction.opcode {
-            opcode if opcode.imm_is_value() => self.map(Value(instruction.imm)).0,
+            Opcode::Select => InstructionId::from(self.map(instruction.select_cond())).0,
             opcode if opcode.is_call() => {
                 let call = &source.calls[instruction.imm as usize];
                 let arguments = source.call_args(call).expect("call arguments out of range");
@@ -116,7 +119,7 @@ impl<'a> Rewriter<'a> {
         self.changed = true;
     }
 
-    pub fn push(&mut self, opcode: Opcode, ty: Type, args: [Value; 2], imm: u32) -> Value {
+    pub fn push(&mut self, opcode: Opcode, ty: Type, args: [Value; 3], imm: u32) -> Value {
         self.changed = true;
         self.output.push(opcode, ty, args, imm)
     }
@@ -132,7 +135,7 @@ impl<'a> Rewriter<'a> {
         match self.output.simplify_binary(opcode, a, b) {
             Simplified::Value(value) => value,
             Simplified::Const(value) => self.iconst(ty, value),
-            Simplified::Operands(a, b) => self.push(opcode, ty, [a, b], 0),
+            Simplified::Operands(a, b) => self.push(opcode, ty, [a, b, Value::NONE], 0),
         }
     }
 
