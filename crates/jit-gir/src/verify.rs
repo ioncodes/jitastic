@@ -1,7 +1,8 @@
 use std::fmt;
 
 use crate::{
-    Condition, Function, Guest, GuestLayout, HostFunctions, Instruction, Opcode, SlotSet, Type,
+    Condition, FlagCondition, Function, Guest, GuestLayout, HostFunctions, Instruction, Opcode,
+    SlotSet, Type,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +183,19 @@ fn check_instruction(
                 bail!("{opcode} type mismatch");
             }
         }
+        Opcode::Iadc | Opcode::Isbc => {
+            if !instruction.ty.is_int()
+                || ty(0) != instruction.ty
+                || ty(1) != instruction.ty
+                || ty(2) != Type::Bool
+            {
+                bail!("{opcode} type mismatch");
+            }
+
+            if instruction.imm != 0 {
+                bail!("{opcode} has an unexpected immediate");
+            }
+        }
         Opcode::Bnot => {
             if !instruction.ty.is_int_or_bool() || ty(0) != instruction.ty {
                 bail!("bnot type mismatch");
@@ -210,6 +224,15 @@ fn check_instruction(
 
             if instruction.ty != Type::Bool || !ty(0).is_int_or_bool() || ty(0) != ty(1) {
                 bail!("icmp type mismatch");
+            }
+        }
+        Opcode::TestFlags => {
+            if FlagCondition::try_from(instruction.imm).is_err() {
+                bail!("bad flag condition");
+            }
+
+            if instruction.ty != Type::Bool || ty(0) != Type::Flags {
+                bail!("test_flags type mismatch");
             }
         }
         Opcode::Select => {
