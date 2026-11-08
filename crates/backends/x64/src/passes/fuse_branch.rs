@@ -146,22 +146,21 @@ fn find_flags_test(
             condition,
             destination,
         } = *instruction
+            && destination == comparison.left
         {
-            if destination == comparison.left {
-                let condition = if comparison.condition == Condition::Eq {
-                    invert(condition)
-                } else {
-                    condition
-                };
+            let condition = if comparison.condition == Condition::Eq {
+                invert(condition)
+            } else {
+                condition
+            };
 
-                return Some((
-                    index,
-                    Predicate::Flags {
-                        value: flags,
-                        condition,
-                    },
-                ));
-            }
+            return Some((
+                index,
+                Predicate::Flags {
+                    value: flags,
+                    condition,
+                },
+            ));
         }
 
         if !instruction.preserves_flags() {
@@ -182,5 +181,9 @@ fn invert(condition: FlagCondition) -> FlagCondition {
         FlagCondition::NotNegative => FlagCondition::Negative,
         FlagCondition::Overflow => FlagCondition::NotOverflow,
         FlagCondition::NotOverflow => FlagCondition::Overflow,
+        FlagCondition::Less => FlagCondition::GreaterEqual,
+        FlagCondition::GreaterEqual => FlagCondition::Less,
+        FlagCondition::LessEqual => FlagCondition::Greater,
+        FlagCondition::Greater => FlagCondition::LessEqual,
     }
 }

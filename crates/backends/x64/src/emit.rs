@@ -671,6 +671,10 @@ impl Assembler<'_, '_> {
         comparison: &Comparison,
         registers: &[PhysicalRegister],
     ) -> Result<(), AssemblyError> {
+        if comparison.reuse_flags {
+            return Ok(());
+        }
+
         let left = usize::from(registers[0].number());
 
         sized!(comparison.bits, "unsupported comparison width", |gpr| {
@@ -700,25 +704,39 @@ impl Assembler<'_, '_> {
             }
             Predicate::Flags { value, condition } => {
                 if let FlagValue::Saved(_) = value {
-                    let flags = usize::from(registers[0].number());
-                    let bit = match condition {
-                        FlagCondition::Carry | FlagCondition::NotCarry => 0u32,
-                        FlagCondition::Zero | FlagCondition::NotZero => 6,
-                        FlagCondition::Negative | FlagCondition::NotNegative => 7,
-                        FlagCondition::Overflow | FlagCondition::NotOverflow => 11,
-                    };
-                    self.code.bt(GPR32[flags], bit)?;
+                    let flags = GPR32[usize::from(registers[0].number())];
+                    let (bit, host) = match condition {
+                        FlagCondition::Carry => (0u32, HostCondition::Below),
+                        FlagCondition::NotCarry => (0, HostCondition::AboveOrEqual),
+                        FlagCondition::Zero => (6, HostCondition::Below),
+                        FlagCondition::NotZero => (6, HostCondition::AboveOrEqual),
+                        FlagCondition::Negative => (7, HostCondition::Below),
+                        FlagCondition::NotNegative => (7, HostCondition::AboveOrEqual),
+                        FlagCondition::Overflow => (11, HostCondition::Below),
+                        FlagCondition::NotOverflow => (11, HostCondition::AboveOrEqual),
+                        FlagCondition::Less
+                        | FlagCondition::GreaterEqual
+                        | FlagCondition::LessEqual
+                        | FlagCondition::Greater => {
+                            let (mask, host) = match condition {
+                                FlagCondition::Less => (0x80, HostCondition::NotEqual),
+                                FlagCondition::GreaterEqual => (0x80, HostCondition::Equal),
+                                FlagCondition::LessEqual => (0xc0, HostCondition::NotEqual),
+                                _ => (0xc0, HostCondition::Equal),
+                            };
 
-                    return Ok(match condition {
-                        FlagCondition::Zero
-                        | FlagCondition::Carry
-                        | FlagCondition::Negative
-                        | FlagCondition::Overflow => HostCondition::Below,
-                        FlagCondition::NotZero
-                        | FlagCondition::NotCarry
-                        | FlagCondition::NotNegative
-                        | FlagCondition::NotOverflow => HostCondition::AboveOrEqual,
-                    });
+                            self.code.mov(r11d, flags)?;
+                            self.code.shr(r11d, 4)?;
+                            self.code.xor(r11d, flags)?;
+                            self.code.test(r11d, mask)?;
+
+                            return Ok(host);
+                        }
+                    };
+
+                    self.code.bt(flags, bit)?;
+
+                    return Ok(host);
                 }
 
                 Ok(match condition {
@@ -730,6 +748,10 @@ impl Assembler<'_, '_> {
                     FlagCondition::NotNegative => HostCondition::NotNegative,
                     FlagCondition::Overflow => HostCondition::Overflow,
                     FlagCondition::NotOverflow => HostCondition::NotOverflow,
+                    FlagCondition::Less => HostCondition::Less,
+                    FlagCondition::GreaterEqual => HostCondition::GreaterOrEqual,
+                    FlagCondition::LessEqual => HostCondition::LessOrEqual,
+                    FlagCondition::Greater => HostCondition::Greater,
                 })
             }
         }

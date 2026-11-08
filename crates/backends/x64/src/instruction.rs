@@ -139,10 +139,15 @@ pub struct Comparison {
     pub bits: u32,
     pub left: VirtualRegister,
     pub right: Source,
+    pub reuse_flags: bool,
 }
 
 impl Comparison {
     fn operands(&self, visit: &mut impl FnMut(Operand)) -> usize {
+        if self.reuse_flags {
+            return 0;
+        }
+
         visit(Operand::Use(self.left));
 
         match self.right {
@@ -162,9 +167,11 @@ impl fmt::Display for Comparison {
             bits,
             left,
             right,
+            reuse_flags,
         } = self;
 
-        write!(f, "cmp{bits}.{condition} {left}, {right}")
+        let operation = if *reuse_flags { "reuse_cmp" } else { "cmp" };
+        write!(f, "{operation}{bits}.{condition} {left}, {right}")
     }
 }
 

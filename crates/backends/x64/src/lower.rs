@@ -410,6 +410,7 @@ impl Lowerer {
             bits,
             left: self.register(function, left)?,
             right: self.source(function, right, bits)?,
+            reuse_flags: false,
         })
     }
 
@@ -431,6 +432,7 @@ impl Lowerer {
             bits: 32,
             left: self.register(function, value)?,
             right: Source::Immediate(0),
+            reuse_flags: false,
         }))
     }
 

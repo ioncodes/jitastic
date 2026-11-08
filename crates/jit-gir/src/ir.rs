@@ -488,10 +488,14 @@ pub enum FlagCondition {
     NotNegative,
     Overflow,
     NotOverflow,
+    Less,
+    GreaterEqual,
+    LessEqual,
+    Greater,
 }
 
 impl FlagCondition {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 12] = [
         Self::Zero,
         Self::NotZero,
         Self::Carry,
@@ -500,6 +504,10 @@ impl FlagCondition {
         Self::NotNegative,
         Self::Overflow,
         Self::NotOverflow,
+        Self::Less,
+        Self::GreaterEqual,
+        Self::LessEqual,
+        Self::Greater,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -512,6 +520,10 @@ impl FlagCondition {
             Self::NotNegative => "not_negative",
             Self::Overflow => "overflow",
             Self::NotOverflow => "not_overflow",
+            Self::Less => "less",
+            Self::GreaterEqual => "greater_equal",
+            Self::LessEqual => "less_equal",
+            Self::Greater => "greater",
         }
     }
 }

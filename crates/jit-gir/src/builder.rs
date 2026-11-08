@@ -315,6 +315,10 @@ impl FunctionBuilder {
         assert!(ty.is_int(), "expected integer operands");
         assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
 
+        let swap = opcode.is_commutative()
+            && self.const_value(a).is_some()
+            && self.const_value(b).is_none();
+        let (a, b) = if swap { (b, a) } else { (a, b) };
         let result = self.function.push(opcode, ty, [a, b, Value::NONE], 0);
 
         (result, Value::Flags(result.into()))
