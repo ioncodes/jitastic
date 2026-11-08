@@ -24,7 +24,8 @@ use crate::link::{
 use crate::patch::{FaultError, FaultStatistics};
 use crate::{
     AssemblyError, CallingConvention, ContextSlot, EntryPoint, FaultResult, Instruction,
-    LowerError, Lowerer, PatchSite, PinnedField, TrampolineInstance, collect_trampolines,
+    LowerError, Lowerer, PatchSite, PinnedField, Trampoline, TrampolineInstance,
+    collect_trampolines,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -293,6 +294,7 @@ pub struct Compiler<S> {
     pipeline: Pipeline,
     registers: Registers,
     arena: Rc<CodeArena>,
+    trampolines: HashMap<(Trampoline, [usize; 3]), *const u8>,
     _state: PhantomData<fn(&mut S)>,
 }
 
@@ -360,6 +362,7 @@ impl<S> Compiler<S> {
             },
             registers: Registers::standalone(fields),
             arena: Rc::new(CodeArena::new(config.arena_capacity)?),
+            trampolines: HashMap::new(),
             _state: PhantomData,
         })
     }
@@ -425,31 +428,40 @@ impl<S> Compiler<S> {
     }
 
     fn allocate_block(
-        &self,
-        mut bytes: Vec<u8>,
+        &mut self,
+        bytes: Vec<u8>,
         sites: &[PatchSite],
         memory: &DataMemory<'_>,
     ) -> Result<(*const u8, Vec<TrampolineInstance>), JitError> {
-        let mut offsets = Vec::new();
+        let mut trampolines = Vec::new();
 
         if let (MemoryAccess::Fastmem, DataMemory::Fastmem(fastmem), Some(memory)) =
             (self.config.access, memory, self.guest.memory)
         {
+            let callbacks = &fastmem.callbacks;
+            let identity = [
+                callbacks.user_context as usize,
+                callbacks.read as usize,
+                callbacks.write as usize,
+            ];
+
             for trampoline in collect_trampolines(sites) {
-                let offset = bytes.len();
-                bytes.extend(trampoline.generate(memory.endian, &fastmem.callbacks)?);
-                offsets.push((trampoline, offset));
+                let address = match self.trampolines.entry((trampoline, identity)) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let code = trampoline.generate(memory.endian, callbacks)?;
+                        *entry.insert(self.arena.allocate(&code)?)
+                    }
+                };
+
+                trampolines.push(TrampolineInstance {
+                    trampoline,
+                    address,
+                });
             }
         }
 
         let entry = self.arena.allocate(&bytes)?;
-        let trampolines = offsets
-            .into_iter()
-            .map(|(trampoline, offset)| TrampolineInstance {
-                trampoline,
-                address: unsafe { entry.add(offset) },
-            })
-            .collect();
 
         Ok((entry, trampolines))
     }
@@ -927,6 +939,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
         self.cells.clear();
         self.links.clear();
         self.compiler.arena = arena;
+        self.compiler.trampolines.clear();
         self.enter = enter;
         self.exit = exit;
         self.required_memory = 0;
