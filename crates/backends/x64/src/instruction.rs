@@ -262,6 +262,17 @@ pub enum Instruction {
         right: VirtualRegister,
         bits: u32,
     },
+    Shuffle {
+        destination: VirtualRegister,
+        left: VirtualRegister,
+        right: VirtualRegister,
+        selector: u8,
+    },
+    ExtractLane {
+        destination: VirtualRegister,
+        source: VirtualRegister,
+        lane: u8,
+    },
     Constant {
         destination: VirtualRegister,
         bits: u32,
@@ -354,11 +365,13 @@ pub enum Instruction {
     LoadHost {
         destination: VirtualRegister,
         address: VirtualRegister,
+        offset: i32,
         size: u32,
         bits: u32,
     },
     StoreHost {
         address: VirtualRegister,
+        offset: i32,
         value: VirtualRegister,
         size: u32,
     },
@@ -528,6 +541,12 @@ impl MachineInstruction for Instruction {
                 left,
                 right,
                 ..
+            }
+            | Self::Shuffle {
+                destination,
+                left,
+                right,
+                ..
             } => {
                 visit(Operand::Use(left));
                 visit(Operand::Use(right));
@@ -535,6 +554,14 @@ impl MachineInstruction for Instruction {
                     register: destination,
                     input: 0,
                 });
+            }
+            Self::ExtractLane {
+                destination,
+                source,
+                ..
+            } => {
+                visit(Operand::Use(source));
+                visit(Operand::Definition(destination));
             }
             Self::Constant { destination, .. }
             | Self::ContextAddress { destination }
@@ -805,6 +832,20 @@ impl fmt::Display for Instruction {
                 right,
                 bits,
             } => write!(f, "{destination} = {operation}{bits} {left}, {right}"),
+            Self::Shuffle {
+                destination,
+                left,
+                right,
+                selector,
+            } => write!(
+                f,
+                "{destination} = shuffle {left}, {right}, {selector:#04x}"
+            ),
+            Self::ExtractLane {
+                destination,
+                source,
+                lane,
+            } => write!(f, "{destination} = extract_lane {source}, {lane}"),
             Self::Constant {
                 destination,
                 bits,
@@ -941,17 +982,22 @@ impl fmt::Display for Instruction {
             Self::LoadHost {
                 destination,
                 address,
+                offset,
                 size,
                 bits,
             } => write!(
                 f,
-                "{destination} = load_host{bits} [{address}], size {size}"
+                "{destination} = load_host{bits} [{address} + {offset:#x}], size {size}"
             ),
             Self::StoreHost {
                 address,
+                offset,
                 value,
                 size,
-            } => write!(f, "store_host [{address}], {value}, size {size}"),
+            } => write!(
+                f,
+                "store_host [{address} + {offset:#x}], {value}, size {size}"
+            ),
             Self::ByteSwap {
                 destination,
                 source,

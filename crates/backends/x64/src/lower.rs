@@ -155,6 +155,11 @@ impl Lowerer {
             for operand in instruction.operands(function) {
                 self.last_use[operand.index()] = index;
             }
+
+            if matches!(instruction.opcode, Opcode::LoadHost | Opcode::StoreHost) {
+                let (base, _) = host_address(function, instruction.args[0]);
+                self.last_use[base.index()] = index;
+            }
         }
 
         for index in (0..function.instructions.len()).rev() {
@@ -180,10 +185,23 @@ impl Lowerer {
                     self.live[index] = true;
                 }
 
-                if self.live[index] {
-                    for operand in instruction.operands(function) {
-                        self.live[operand.index()] = true;
+                if !self.live[index] {
+                    continue;
+                }
+
+                if matches!(instruction.opcode, Opcode::LoadHost | Opcode::StoreHost) {
+                    let (base, _) = host_address(function, instruction.args[0]);
+                    self.live[base.index()] = true;
+
+                    if instruction.opcode == Opcode::StoreHost {
+                        self.live[instruction.args[1].index()] = true;
                     }
+
+                    continue;
+                }
+
+                for operand in instruction.operands(function) {
+                    self.live[operand.index()] = true;
                 }
             }
         }
@@ -447,6 +465,7 @@ impl Lowerer {
         match ty {
             Type::Bool | Type::I32 | Type::F32 | Type::Flags => Ok(32),
             Type::I64 | Type::F64 => Ok(64),
+            Type::F32X4 => Ok(128),
             _ => Err(self.error(format!("unsupported type {ty}"))),
         }
     }
@@ -482,7 +501,7 @@ impl Lowerer {
 
             let result = if instruction.has_result() && !deferred {
                 self.bits(instruction.ty)?;
-                let class = if instruction.ty.is_float() {
+                let class = if instruction.ty.is_float() || instruction.ty.is_vector() {
                     RegisterClass::Float
                 } else {
                     RegisterClass::Integer
@@ -513,11 +532,7 @@ impl Lowerer {
 
                     self.bits(slot.ty)?;
 
-                    let bits = if slot.ty == Type::Bool {
-                        8
-                    } else {
-                        slot.ty.bits()
-                    };
+                    let bits = slot.size * 8;
 
                     let offset = i32::try_from(slot.offset)
                         .map_err(|_| self.error("context offset exceeds signed displacement"))?;
@@ -681,8 +696,13 @@ impl Lowerer {
                         to,
                     })
                 }
-                Opcode::Fadd | Opcode::Fsub | Opcode::Fmul | Opcode::Fdiv => {
-                    if !instruction.ty.is_float()
+                Opcode::Fadd
+                | Opcode::Fsub
+                | Opcode::Fmul
+                | Opcode::Fdiv
+                | Opcode::Fmin
+                | Opcode::Fmax => {
+                    if !(instruction.ty.is_float() || instruction.ty.is_vector())
                         || self.value_type(function, a)? != instruction.ty
                         || self.value_type(function, b)? != instruction.ty
                     {
@@ -752,6 +772,36 @@ impl Lowerer {
                         output_flags: self.values[index].flags.map(FlagValue::Saved),
                         left: self.register(function, a)?,
                         right,
+                    })
+                }
+                Opcode::Shuffle => {
+                    if instruction.ty != Type::F32X4
+                        || !matches!(self.value_type(function, a)?, Type::F32 | Type::F32X4)
+                        || !matches!(self.value_type(function, b)?, Type::F32 | Type::F32X4)
+                    {
+                        return Err(self.error("shuffle operands must hold f32 lanes"));
+                    }
+
+                    Some(Instruction::Shuffle {
+                        destination: result.expect("typed instructions have a result"),
+                        left: self.register(function, a)?,
+                        right: self.register(function, b)?,
+                        selector: u8::try_from(instruction.imm)
+                            .map_err(|_| self.error("invalid shuffle selector"))?,
+                    })
+                }
+                Opcode::ExtractLane => {
+                    if instruction.ty != Type::F32
+                        || self.value_type(function, a)? != Type::F32X4
+                        || instruction.imm >= 4
+                    {
+                        return Err(self.error("invalid lane extraction"));
+                    }
+
+                    Some(Instruction::ExtractLane {
+                        destination: result.expect("typed instructions have a result"),
+                        source: self.register(function, a)?,
+                        lane: instruction.imm as u8,
                     })
                 }
                 Opcode::Bswap => {
@@ -941,25 +991,31 @@ impl Lowerer {
                     };
 
                     if self.value_type(function, a)? != Type::I64
-                        || !matches!(ty, Type::I32 | Type::I64)
-                        || !ty.is_valid_access_size(instruction.imm)
+                        || !matches!(
+                            ty,
+                            Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::F32X4
+                        )
+                        || !ty.is_valid_host_access(instruction.imm)
                     {
                         return Err(self.error("invalid host memory access"));
                     }
 
-                    let address = self.register(function, a)?;
+                    let (base, offset) = host_address(function, a);
+                    let address = self.register(function, base)?;
                     let size = instruction.imm;
 
                     if load {
                         Some(Instruction::LoadHost {
                             destination: result.expect("typed instructions have a result"),
                             address,
+                            offset,
                             size,
                             bits: ty.bits(),
                         })
                     } else {
                         Some(Instruction::StoreHost {
                             address,
+                            offset,
                             value: self.register(function, b)?,
                             size,
                         })
@@ -1109,9 +1165,7 @@ impl Lowerer {
                         });
 
                     let condition = if instruction.opcode == Opcode::CallIf {
-                        if self.value_type(function, a)? != Type::Bool
-                            || instruction.ty != Type::Void
-                        {
+                        if self.value_type(function, a)? != Type::Bool {
                             return Err(self.error("invalid conditional call"));
                         }
                         Some(self.register(function, a)?)
@@ -1131,6 +1185,9 @@ impl Lowerer {
 
                     None
                 }
+                Opcode::StateAddress => Some(Instruction::ContextAddress {
+                    destination: result.expect("typed instructions have a result"),
+                }),
                 Opcode::ExitIf => Some(Instruction::ReturnIf {
                     condition: self.condition(function, a)?,
                 }),
@@ -1211,5 +1268,30 @@ impl Lowerer {
         }
 
         Ok(())
+    }
+}
+
+fn host_address(function: &Function, address: Value) -> (Value, i32) {
+    let Value::Result(_) = address else {
+        return (address, 0);
+    };
+
+    let instruction = function.instruction(address);
+
+    if instruction.opcode != Opcode::Iadd {
+        return (address, 0);
+    }
+
+    let [left, right, _] = instruction.args;
+    let displacement = |value| {
+        function
+            .const_value(value)
+            .and_then(|constant| i32::try_from(constant as i64).ok())
+    };
+
+    match (displacement(right), displacement(left)) {
+        (Some(offset), _) => (left, offset),
+        (None, Some(offset)) => (right, offset),
+        (None, None) => (address, 0),
     }
 }

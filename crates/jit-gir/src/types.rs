@@ -13,6 +13,7 @@ pub enum Type {
     F16,
     F32,
     F64,
+    F32X4,
     Flags,
 }
 
@@ -29,6 +30,7 @@ impl Type {
             Type::F16 => "f16",
             Type::F32 => "f32",
             Type::F64 => "f64",
+            Type::F32X4 => "f32x4",
             Type::Flags => "flags",
         }
     }
@@ -45,6 +47,10 @@ impl Type {
         matches!(self, Type::F8 | Type::F16 | Type::F32 | Type::F64)
     }
 
+    pub const fn is_vector(self) -> bool {
+        matches!(self, Type::F32X4)
+    }
+
     pub const fn bits(self) -> u32 {
         match self {
             Type::Void => 0,
@@ -53,18 +59,27 @@ impl Type {
             Type::I16 | Type::F16 => 16,
             Type::I32 | Type::F32 | Type::Flags => 32,
             Type::I64 | Type::F64 => 64,
+            Type::F32X4 => 128,
         }
     }
 
     pub const fn mask(self) -> u64 {
         match self.bits() {
             0 => 0,
-            bits => u64::MAX >> (64 - bits),
+            bits => u64::MAX >> 64u32.saturating_sub(bits),
         }
     }
 
     pub const fn is_valid_access_size(self, size: u32) -> bool {
         matches!(size, 1 | 2 | 4 | 8) && size * 8 <= self.bits()
+    }
+
+    pub const fn is_valid_host_access(self, size: u32) -> bool {
+        match self {
+            Type::F32 | Type::F64 => size * 8 == self.bits(),
+            Type::F32X4 => matches!(size, 8 | 16),
+            _ => self.is_int() && self.is_valid_access_size(size),
+        }
     }
 }
 

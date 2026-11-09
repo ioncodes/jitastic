@@ -17,6 +17,8 @@ pub enum Opcode {
     Fsub,
     Fmul,
     Fdiv,
+    Fmin,
+    Fmax,
     Fcmp,
     Fma,
     Fms,
@@ -59,6 +61,9 @@ pub enum Opcode {
     Iadc,
     Isbc,
     TestFlags,
+    StateAddress,
+    Shuffle,
+    ExtractLane,
 }
 
 impl Opcode {
@@ -74,6 +79,8 @@ impl Opcode {
             Opcode::Fsub => "fsub",
             Opcode::Fmul => "fmul",
             Opcode::Fdiv => "fdiv",
+            Opcode::Fmin => "fmin",
+            Opcode::Fmax => "fmax",
             Opcode::Fcmp => "fcmp",
             Opcode::Fma => "fma",
             Opcode::Fms => "fms",
@@ -116,6 +123,9 @@ impl Opcode {
             Opcode::Iadc => "iadc",
             Opcode::Isbc => "isbc",
             Opcode::TestFlags => "test_flags",
+            Opcode::StateAddress => "state_address",
+            Opcode::Shuffle => "shuffle",
+            Opcode::ExtractLane => "extract_lane",
         }
     }
 
@@ -141,13 +151,16 @@ impl Opcode {
                     | Opcode::Iadc
                     | Opcode::Isbc
                     | Opcode::TestFlags
+                    | Opcode::StateAddress
+                    | Opcode::Shuffle
+                    | Opcode::ExtractLane
             )
     }
 
     pub const fn is_float_binary(self) -> bool {
         matches!(
             self,
-            Opcode::Fadd | Opcode::Fsub | Opcode::Fmul | Opcode::Fdiv
+            Opcode::Fadd | Opcode::Fsub | Opcode::Fmul | Opcode::Fdiv | Opcode::Fmin | Opcode::Fmax
         )
     }
 
@@ -237,7 +250,8 @@ impl Opcode {
             | Opcode::Call
             | Opcode::Exit
             | Opcode::Jump
-            | Opcode::PushReturn => 0,
+            | Opcode::PushReturn
+            | Opcode::StateAddress => 0,
             Opcode::Bitcast
             | Opcode::Fconvert
             | Opcode::Fsqrt
@@ -258,12 +272,15 @@ impl Opcode {
             | Opcode::JumpIf
             | Opcode::JumpIndirect
             | Opcode::JumpReturn
-            | Opcode::TestFlags => 1,
+            | Opcode::TestFlags
+            | Opcode::ExtractLane => 1,
             Opcode::Fcmp
             | Opcode::Fadd
             | Opcode::Fsub
             | Opcode::Fmul
             | Opcode::Fdiv
+            | Opcode::Fmin
+            | Opcode::Fmax
             | Opcode::Iadd
             | Opcode::Isub
             | Opcode::Imul
@@ -279,7 +296,8 @@ impl Opcode {
             | Opcode::Icmp
             | Opcode::Select
             | Opcode::Store
-            | Opcode::StoreHost => 2,
+            | Opcode::StoreHost
+            | Opcode::Shuffle => 2,
             Opcode::Iadc | Opcode::Isbc | Opcode::Fma | Opcode::Fms => 3,
         }
     }
@@ -856,6 +874,8 @@ impl Function {
             | Opcode::Fsub
             | Opcode::Fmul
             | Opcode::Fdiv
+            | Opcode::Fmin
+            | Opcode::Fmax
             | Opcode::Iadd
             | Opcode::Isub
             | Opcode::Imul
@@ -896,6 +916,8 @@ impl Function {
             },
             Opcode::SextInReg => write!(out, " .{imm} {a}"),
             Opcode::Bswap => write!(out, " .{imm} {a}"),
+            Opcode::Shuffle => write!(out, " .{imm:#04x} {a}, {b}"),
+            Opcode::ExtractLane => write!(out, " .{imm} {a}"),
             Opcode::TestFlags => match FlagCondition::try_from(imm) {
                 Ok(condition) => write!(out, " {condition}, {a}"),
                 Err(value) => write!(out, " <invalid flag condition {value}>, {a}"),
@@ -923,7 +945,7 @@ impl Function {
 
                 out.write_char(')')
             }
-            Opcode::Exit => Ok(()),
+            Opcode::Exit | Opcode::StateAddress => Ok(()),
             Opcode::Jump | Opcode::JumpIf | Opcode::PushReturn => {
                 if opcode == Opcode::JumpIf {
                     write!(out, " {a},")?;

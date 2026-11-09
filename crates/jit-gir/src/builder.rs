@@ -9,6 +9,8 @@ use crate::{
     Slot, SlotSet, Type, Value,
 };
 
+const FITS_DEPTH: u32 = 4;
+
 #[derive(Clone, Copy, Debug)]
 struct CachedAccess {
     address: Value,
@@ -159,15 +161,55 @@ impl FunctionBuilder {
     }
 
     pub fn set_state(&mut self, slot: Slot, value: Value) {
-        assert_eq!(
-            self.layout.slot(slot).ty,
-            self.function.value_type(value),
-            "slot type mismatch"
+        let layout = self.layout.slot(slot);
+        let (ty, narrow, bits, mask) = (
+            layout.ty,
+            layout.is_narrow(),
+            layout.size * 8,
+            layout.storage_mask(),
         );
+
+        assert_eq!(ty, self.function.value_type(value), "slot type mismatch");
+
+        let value = if narrow && !self.fits(value, bits, FITS_DEPTH) {
+            let mask = self.iconst(ty, mask);
+            self.band(value, mask)
+        } else {
+            value
+        };
 
         self.assumed.remove(slot);
         self.cache[slot.index()] = Some(value);
         self.dirty.insert(slot);
+    }
+
+    fn fits(&self, value: Value, bits: u32, depth: u32) -> bool {
+        if let Some(constant) = self.const_value(value) {
+            return constant >> bits == 0;
+        }
+
+        let Value::Result(_) = value else {
+            return false;
+        };
+
+        let instruction = *self.function.instruction(value);
+        let [a, b, _] = instruction.args;
+        let depth = depth.saturating_sub(1);
+
+        match instruction.opcode {
+            Opcode::GetState => self.layout.slot(instruction.slot()).size * 8 <= bits,
+            Opcode::LoadHost | Opcode::Bswap => instruction.imm * 8 <= bits,
+            Opcode::Zext => self.function.value_type(a).bits() <= bits,
+            Opcode::Lshr => self.const_value(b).is_some_and(|shift| {
+                shift < u64::from(instruction.ty.bits())
+                    && instruction.ty.bits() - shift as u32 <= bits
+            }),
+            _ if depth == 0 => false,
+            Opcode::Band => self.fits(a, bits, depth) || self.fits(b, bits, depth),
+            Opcode::Bor | Opcode::Bxor => self.fits(a, bits, depth) && self.fits(b, bits, depth),
+            Opcode::Select => self.fits(a, bits, depth) && self.fits(b, bits, depth),
+            _ => false,
+        }
     }
 
     fn flush_memory(&mut self) {
@@ -320,9 +362,43 @@ impl FunctionBuilder {
             "expected floating point binary opcode"
         );
         let ty = self.function.value_type(a);
-        assert!(ty.is_float(), "unsupported floating point type");
+        assert!(
+            ty.is_float() || ty.is_vector(),
+            "unsupported floating point type"
+        );
         assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
         self.emit(opcode, ty, [a, b, Value::NONE], 0)
+    }
+
+    pub fn shuffle(&mut self, a: Value, b: Value, selector: u8) -> Value {
+        for value in [a, b] {
+            assert!(
+                matches!(self.function.value_type(value), Type::F32 | Type::F32X4),
+                "shuffle operands must hold f32 lanes"
+            );
+        }
+
+        self.emit(
+            Opcode::Shuffle,
+            Type::F32X4,
+            [a, b, Value::NONE],
+            u32::from(selector),
+        )
+    }
+
+    pub fn extract_lane(&mut self, vector: Value, lane: u32) -> Value {
+        assert_eq!(
+            self.function.value_type(vector),
+            Type::F32X4,
+            "expected an f32x4 vector"
+        );
+        assert!(lane < 4, "lane out of range");
+        self.emit(
+            Opcode::ExtractLane,
+            Type::F32,
+            [vector, Value::NONE, Value::NONE],
+            lane,
+        )
     }
 
     pub fn binary_flags(&mut self, opcode: Opcode, a: Value, b: Value) -> (Value, Value) {
@@ -794,10 +870,7 @@ impl FunctionBuilder {
             Type::I64,
             "expected host pointer"
         );
-        assert!(
-            ty.is_int() && ty.is_valid_access_size(size),
-            "invalid host load width"
-        );
+        assert!(ty.is_valid_host_access(size), "invalid host load width");
         self.flush_memory();
         self.cached = None;
         self.emit(
@@ -815,10 +888,7 @@ impl FunctionBuilder {
             Type::I64,
             "expected host pointer"
         );
-        assert!(
-            ty.is_int() && ty.is_valid_access_size(size),
-            "invalid host store width"
-        );
+        assert!(ty.is_valid_host_access(size), "invalid host store width");
         self.flush_memory();
         self.cached = None;
         self.emit(
@@ -833,26 +903,33 @@ impl FunctionBuilder {
         self.emit_call(function, arguments, None)
     }
 
-    pub fn call_if(&mut self, condition: Value, function: HostFunctionId, arguments: &[Value]) {
+    pub fn call_if(
+        &mut self,
+        condition: Value,
+        function: HostFunctionId,
+        arguments: &[Value],
+    ) -> Option<Value> {
         assert_eq!(
             self.function.value_type(condition),
             Type::Bool,
             "expected boolean condition"
         );
-        assert_eq!(
-            self.host
-                .get(function)
-                .expect("invalid host function")
-                .return_type,
-            Type::Void,
-            "conditional calls cannot return a value"
-        );
+
+        let return_type = self
+            .host
+            .get(function)
+            .expect("invalid host function")
+            .return_type;
 
         if self.const_value(condition) == Some(0) {
-            return;
+            return (return_type != Type::Void).then(|| self.iconst(return_type, 0));
         }
 
-        self.emit_call(function, arguments, Some(condition));
+        self.emit_call(function, arguments, Some(condition))
+    }
+
+    pub fn state_address(&mut self) -> Value {
+        self.emit(Opcode::StateAddress, Type::I64, [Value::NONE; 3], 0)
     }
 
     fn emit_call(

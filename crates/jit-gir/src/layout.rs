@@ -16,6 +16,17 @@ pub struct SlotLayout {
     pub name: &'static str,
     pub offset: u32,
     pub ty: Type,
+    pub size: u32,
+}
+
+impl SlotLayout {
+    pub const fn is_narrow(&self) -> bool {
+        self.size * 8 < self.ty.bits()
+    }
+
+    pub const fn storage_mask(&self) -> u64 {
+        u64::MAX >> (64 - self.size * 8)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -69,16 +80,35 @@ impl GuestLayoutBuilder {
     }
 
     pub fn add_slot(&mut self, name: &'static str, ty: Type, offset: usize) -> Slot {
+        self.add_narrow_slot(name, ty, ty.bits().div_ceil(8), offset)
+    }
+
+    pub fn add_narrow_slot(
+        &mut self,
+        name: &'static str,
+        ty: Type,
+        size: u32,
+        offset: usize,
+    ) -> Slot {
         assert!(
             self.slots.len() < SlotSet::CAPACITY,
             "too many slots for SlotSet"
         );
         assert_ne!(ty, Type::Void, "slot cannot have type void");
+        assert!(
+            size == ty.bits().div_ceil(8) || (ty.is_int() && ty.is_valid_access_size(size)),
+            "invalid slot storage size"
+        );
 
         let offset = u32::try_from(offset).expect("slot offset exceeds u32");
         let slot = Slot(self.slots.len() as u16);
 
-        self.slots.push(SlotLayout { name, offset, ty });
+        self.slots.push(SlotLayout {
+            name,
+            offset,
+            ty,
+            size,
+        });
         slot
     }
 

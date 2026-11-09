@@ -105,8 +105,7 @@ struct Assembler<'a, 'e> {
     convention: CallingConvention,
     registers: &'a Registers,
     environment: Option<&'a mut LinkEnvironment<'e>>,
-    spill_base: i32,
-    spill_count: usize,
+    spill_offsets: Vec<i32>,
     remaining: usize,
     linked: bool,
     edges: Vec<(usize, u64)>,
@@ -206,7 +205,16 @@ fn assemble_inner(
         CallingConvention::SystemV => 0,
     };
 
-    let spill_bytes = spill_slots.len() * 8;
+    let mut spill_offsets = Vec::with_capacity(spill_slots.len());
+    let mut spill_bytes = 0;
+
+    for class in spill_slots {
+        spill_offsets.push((spill_base + spill_bytes) as i32);
+        spill_bytes += match class {
+            RegisterClass::Integer => 8,
+            RegisterClass::Float => 16,
+        };
+    }
 
     if linked && spill_base + spill_bytes > link::FRAME_SIZE as usize {
         return Err(AssemblyError(
@@ -233,8 +241,7 @@ fn assemble_inner(
         convention,
         registers,
         environment,
-        spill_base: spill_base as i32,
-        spill_count: spill_slots.len(),
+        spill_offsets,
         remaining: function.instructions.len(),
         linked,
         edges: Vec::new(),
@@ -627,11 +634,10 @@ impl Assembler<'_, '_> {
     }
 
     fn spill_offset(&self, slot: SpillSlot) -> Result<i32, AssemblyError> {
-        if slot.index() >= self.spill_count {
-            return Err(AssemblyError("spill slot out of range".into()));
-        }
-
-        Ok(self.spill_base + slot.index() as i32 * 8)
+        self.spill_offsets
+            .get(slot.index())
+            .copied()
+            .ok_or_else(|| AssemblyError("spill slot out of range".into()))
     }
 
     fn check_convention(&self, convention: CallingConvention) -> Result<(), AssemblyError> {
@@ -1006,8 +1012,26 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     (jit_gir::Opcode::Fmul, 64) => self.code.mulsd(destination, right)?,
                     (jit_gir::Opcode::Fdiv, 32) => self.code.divss(destination, right)?,
                     (jit_gir::Opcode::Fdiv, 64) => self.code.divsd(destination, right)?,
+                    (jit_gir::Opcode::Fadd, 128) => self.code.addps(destination, right)?,
+                    (jit_gir::Opcode::Fsub, 128) => self.code.subps(destination, right)?,
+                    (jit_gir::Opcode::Fmul, 128) => self.code.mulps(destination, right)?,
+                    (jit_gir::Opcode::Fdiv, 128) => self.code.divps(destination, right)?,
+                    (jit_gir::Opcode::Fmin, 32) => self.code.minss(destination, right)?,
+                    (jit_gir::Opcode::Fmin, 64) => self.code.minsd(destination, right)?,
+                    (jit_gir::Opcode::Fmin, 128) => self.code.minps(destination, right)?,
+                    (jit_gir::Opcode::Fmax, 32) => self.code.maxss(destination, right)?,
+                    (jit_gir::Opcode::Fmax, 64) => self.code.maxsd(destination, right)?,
+                    (jit_gir::Opcode::Fmax, 128) => self.code.maxps(destination, right)?,
                     _ => return Err(AssemblyError("unsupported floating point operation".into())),
                 }
+            }
+            Instruction::Shuffle { selector, .. } => {
+                self.code
+                    .shufps(XMM[register(2)], XMM[register(1)], u32::from(selector))?;
+            }
+            Instruction::ExtractLane { lane, .. } => {
+                self.code
+                    .pshufd(XMM[register(1)], XMM[register(0)], u32::from(lane))?;
             }
             Instruction::LoadContext { bits, offset, .. }
                 if registers[0].class() == RegisterClass::Float =>
@@ -1060,6 +1084,9 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     8 => self
                         .code
                         .movzx(GPR32[destination], byte_ptr(context + offset))?,
+                    16 => self
+                        .code
+                        .movzx(GPR32[destination], word_ptr(context + offset))?,
                     32 => self
                         .code
                         .mov(GPR32[destination], dword_ptr(context + offset))?,
@@ -1074,6 +1101,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
 
                 match bits {
                     8 => self.code.mov(byte_ptr(context + offset), GPR8[source])?,
+                    16 => self.code.mov(word_ptr(context + offset), GPR16[source])?,
                     32 => self.code.mov(dword_ptr(context + offset), GPR32[source])?,
                     64 => self.code.mov(qword_ptr(context + offset), GPR64[source])?,
                     _ => return Err(AssemblyError("unsupported context store width".into())),
@@ -1363,8 +1391,21 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 direct_access(&mut self.code, memory, size, registers[0], kind)?;
                 self.insert_patch_point(offset, size, registers[0], kind)?;
             }
-            Instruction::LoadHost { size, .. } => {
-                let address = GPR64[register(0)];
+            Instruction::LoadHost { size, offset, .. }
+                if registers[1].class() == RegisterClass::Float =>
+            {
+                let address = GPR64[register(0)] + offset;
+                let destination = XMM[register(1)];
+
+                match size {
+                    4 => self.code.movss(destination, dword_ptr(address))?,
+                    8 => self.code.movsd_2(destination, qword_ptr(address))?,
+                    16 => self.code.movups(destination, xmmword_ptr(address))?,
+                    _ => return Err(AssemblyError("invalid float access size".into())),
+                }
+            }
+            Instruction::LoadHost { size, offset, .. } => {
+                let address = GPR64[register(0)] + offset;
                 let destination = register(1);
 
                 match size {
@@ -1375,8 +1416,21 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     _ => return Err(AssemblyError("invalid memory access size".into())),
                 }
             }
-            Instruction::StoreHost { size, .. } => {
-                let address = GPR64[register(0)];
+            Instruction::StoreHost { size, offset, .. }
+                if registers[1].class() == RegisterClass::Float =>
+            {
+                let address = GPR64[register(0)] + offset;
+                let value = XMM[register(1)];
+
+                match size {
+                    4 => self.code.movss(dword_ptr(address), value)?,
+                    8 => self.code.movsd_2(qword_ptr(address), value)?,
+                    16 => self.code.movups(xmmword_ptr(address), value)?,
+                    _ => return Err(AssemblyError("invalid float access size".into())),
+                }
+            }
+            Instruction::StoreHost { size, offset, .. } => {
+                let address = GPR64[register(0)] + offset;
                 let value = register(1);
 
                 match size {
@@ -1459,6 +1513,11 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     let mut code = CodeAssembler::new(64)?;
                     let mut done = code.create_label();
                     code.test(condition, condition)?;
+
+                    if return_bits != 0 {
+                        code.mov(eax, 0)?;
+                    }
+
                     code.jz(done)?;
                     code.call(r11)?;
                     code.set_label(&mut done)?;
@@ -1552,7 +1611,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
 
         match class {
             RegisterClass::Integer => self.code.mov(qword_ptr(rsp + offset), GPR64[from])?,
-            RegisterClass::Float => self.code.movsd_2(qword_ptr(rsp + offset), XMM[from])?,
+            RegisterClass::Float => self.code.movups(xmmword_ptr(rsp + offset), XMM[from])?,
         }
 
         Ok(())
@@ -1565,7 +1624,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
 
         match class {
             RegisterClass::Integer => self.code.mov(GPR64[to], qword_ptr(rsp + offset))?,
-            RegisterClass::Float => self.code.movsd_2(XMM[to], qword_ptr(rsp + offset))?,
+            RegisterClass::Float => self.code.movups(XMM[to], xmmword_ptr(rsp + offset))?,
         }
 
         Ok(())

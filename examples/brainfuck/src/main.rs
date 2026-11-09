@@ -100,7 +100,7 @@ fn main() {
         }),
     )
     .expect("cannot create the JIT");
-    os::install_fault_handler();
+    os::install_fault_handler(&jit);
     let mut context = Context::default();
     let started = Instant::now();
 

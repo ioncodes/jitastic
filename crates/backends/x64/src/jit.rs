@@ -1,4 +1,3 @@
-use crate::active::ActiveRun;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -305,8 +304,6 @@ impl<S> Block<S> {
             (requirement, _) => panic!("block expects {requirement:?} guest memory"),
         };
 
-        let active = ActiveRun::new(ptr::from_ref(self).cast(), dispatch_block::<S>);
-        let _guard = self.fastmem.as_ref().map(|_| active.enter());
         unsafe { (self.entry)(ptr::from_mut(state).cast(), memory_pointer) }
     }
 }
@@ -326,7 +323,7 @@ impl<S> Compiler<S> {
         let slots = &guest.layout.slots;
 
         for slot in slots {
-            let end = slot.offset as usize + slot.ty.bits().div_ceil(8) as usize;
+            let end = slot.offset as usize + slot.size as usize;
 
             if end > size_of::<S>() {
                 return Err(JitError::Layout(slot.name));
@@ -351,7 +348,7 @@ impl<S> Compiler<S> {
                 .get(fields.len())
                 .ok_or(JitError::Pin("too many pinned slots"))?;
 
-            if !matches!(slot.ty, Type::I32 | Type::I64) {
+            if !matches!(slot.ty, Type::I32 | Type::I64) || slot.is_narrow() {
                 return Err(JitError::Pin("pinned slot must be I32 or I64"));
             }
 
@@ -547,10 +544,10 @@ impl<S> Compiler<S> {
 fn overlaps(slots: &[SlotLayout], index: usize) -> bool {
     let slot = &slots[index];
     let start = slot.offset;
-    let end = start + slot.ty.bits().div_ceil(8);
+    let end = start + slot.size;
 
     slots.iter().enumerate().any(|(other_index, other)| {
-        let other_end = other.offset + other.ty.bits().div_ceil(8);
+        let other_end = other.offset + other.size;
 
         other_index != index && start < other_end && other.offset < end
     })
@@ -753,10 +750,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
             dispatch: self.dispatch.as_ptr().cast(),
         };
         let enter = self.enter;
-        let active = ActiveRun::new(ptr::from_ref(self).cast(), dispatch_jit::<F>);
-        let guard = matches!(self.memory, DataMemory::Fastmem(_)).then(|| active.enter());
         unsafe { enter(ptr::from_mut(state).cast(), memory, &mut context, entry) };
-        drop(guard);
 
         if context.status == link::EXIT {
             return Ok(None);
@@ -1028,20 +1022,4 @@ impl<F: Frontend> Drop for Jit<'_, F> {
             drop(Box::from_raw(self.empty.as_ptr()));
         }
     }
-}
-
-fn dispatch_jit<F: Frontend>(
-    context: *const (),
-    instruction: *const u8,
-    address: *const u8,
-) -> Result<FaultResult, FaultError> {
-    unsafe { &*context.cast::<Jit<'_, F>>() }.handle_fault(instruction, address)
-}
-
-fn dispatch_block<S>(
-    context: *const (),
-    instruction: *const u8,
-    address: *const u8,
-) -> Result<FaultResult, FaultError> {
-    unsafe { &*context.cast::<Block<S>>() }.handle_fault(instruction, address)
 }

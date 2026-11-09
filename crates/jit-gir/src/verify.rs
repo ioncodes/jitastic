@@ -131,6 +131,11 @@ fn check_instruction(
     let ty = |operand: usize| function.value_type(instruction.args[operand]);
 
     match opcode {
+        Opcode::StateAddress => {
+            if instruction.ty != Type::I64 || instruction.imm != 0 {
+                bail!("state_address must produce an i64 without an immediate");
+            }
+        }
         Opcode::Iconst => {
             if !instruction.ty.is_int_or_bool() {
                 bail!("iconst of {}", instruction.ty);
@@ -221,9 +226,26 @@ fn check_instruction(
                 bail!("{opcode} type mismatch");
             }
         }
-        Opcode::Fadd | Opcode::Fsub | Opcode::Fmul | Opcode::Fdiv => {
-            if !instruction.ty.is_float() || ty(0) != instruction.ty || ty(1) != instruction.ty {
+        Opcode::Fadd | Opcode::Fsub | Opcode::Fmul | Opcode::Fdiv | Opcode::Fmin | Opcode::Fmax => {
+            if !(instruction.ty.is_float() || instruction.ty.is_vector())
+                || ty(0) != instruction.ty
+                || ty(1) != instruction.ty
+            {
                 bail!("{opcode} type mismatch");
+            }
+        }
+        Opcode::Shuffle => {
+            if instruction.ty != Type::F32X4
+                || !matches!(ty(0), Type::F32 | Type::F32X4)
+                || !matches!(ty(1), Type::F32 | Type::F32X4)
+                || instruction.imm > u32::from(u8::MAX)
+            {
+                bail!("shuffle type or selector mismatch");
+            }
+        }
+        Opcode::ExtractLane => {
+            if instruction.ty != Type::F32 || ty(0) != Type::F32X4 || instruction.imm >= 4 {
+                bail!("extract_lane type or lane mismatch");
             }
         }
         Opcode::Bswap => {
@@ -305,6 +327,7 @@ fn check_instruction(
             }
         }
         Opcode::Load | Opcode::Store | Opcode::LoadHost | Opcode::StoreHost => {
+            let host = matches!(opcode, Opcode::LoadHost | Opcode::StoreHost);
             let value_type = if matches!(opcode, Opcode::Load | Opcode::LoadHost) {
                 instruction.ty
             } else {
@@ -312,20 +335,27 @@ fn check_instruction(
             };
 
             if !ty(0).is_int()
-                || !value_type.is_int()
+                || !(value_type.is_int()
+                    || host && (value_type.is_float() || value_type.is_vector()))
                 || (matches!(opcode, Opcode::Store | Opcode::StoreHost)
                     && instruction.ty != Type::Void)
             {
                 bail!("{opcode} type mismatch");
             }
 
-            if !value_type.is_valid_access_size(instruction.imm) {
+            let valid = if host {
+                value_type.is_valid_host_access(instruction.imm)
+            } else {
+                value_type.is_valid_access_size(instruction.imm)
+            };
+
+            if !valid {
                 bail!("{opcode} of {} bytes into {value_type}", instruction.imm);
             }
         }
         Opcode::Call | Opcode::CallIf => {
-            if opcode == Opcode::CallIf && (ty(0) != Type::Bool || instruction.ty != Type::Void) {
-                bail!("conditional call requires a boolean condition and no result");
+            if opcode == Opcode::CallIf && ty(0) != Type::Bool {
+                bail!("conditional call requires a boolean condition");
             }
             let (host_function, arguments) = call_site.expect("call site was checked above");
 

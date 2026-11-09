@@ -3,6 +3,8 @@ use super::*;
 impl FunctionBuilder {
     pub(super) fn emit(&mut self, opcode: Opcode, ty: Type, args: [Value; 3], imm: u32) -> Value {
         let eligible = (opcode.is_binary() && !matches!(opcode, Opcode::Udiv | Opcode::Sdiv))
+            || opcode.is_float_binary()
+            || opcode.is_float_unary()
             || matches!(
                 opcode,
                 Opcode::Bitcast
@@ -18,6 +20,10 @@ impl FunctionBuilder {
                     | Opcode::Iadc
                     | Opcode::Isbc
                     | Opcode::TestFlags
+                    | Opcode::StateAddress
+                    | Opcode::Fcmp
+                    | Opcode::Shuffle
+                    | Opcode::ExtractLane
             );
         let key = (opcode, ty, args, imm);
 

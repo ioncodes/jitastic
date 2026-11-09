@@ -1,3 +1,10 @@
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+use x64::{FaultError, FaultResult, Jit};
+
+use crate::frontend::BrainfuckFrontend;
+
 #[cfg(windows)]
 mod windows {
     use std::ptr;
@@ -37,7 +44,7 @@ mod windows {
         let instruction_address = record.ExceptionAddress.cast::<u8>().cast_const();
         let fault_address = record.ExceptionInformation[1] as *const u8;
 
-        match x64::handle_fault(instruction_address, fault_address)
+        match super::handle_fault(instruction_address, fault_address)
             .unwrap_or_else(|_| std::process::abort())
         {
             FaultResult::Handled => EXCEPTION_CONTINUE_EXECUTION,
@@ -56,7 +63,7 @@ mod windows {
         }
     }
 
-    pub fn install_fault_handler() {
+    pub fn install() {
         let handler = unsafe { AddVectoredExceptionHandler(1, Some(handle_exception)) };
         assert!(!handler.is_null(), "cannot install the fault handler");
     }
@@ -99,7 +106,7 @@ mod linux {
         let instruction_address = context.uc_mcontext.gregs[libc::REG_RIP as usize] as *const u8;
         let fault_address = unsafe { (*info).si_addr() }.cast::<u8>().cast_const();
 
-        match x64::handle_fault(instruction_address, fault_address)
+        match super::handle_fault(instruction_address, fault_address)
             .unwrap_or_else(|_| std::process::abort())
         {
             FaultResult::Handled => {}
@@ -116,7 +123,7 @@ mod linux {
         }
     }
 
-    pub fn install_fault_handler() {
+    pub fn install() {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_flags = libc::SA_SIGINFO;
         action.sa_sigaction = handle_sigsegv as *const () as usize;
@@ -127,7 +134,29 @@ mod linux {
 }
 
 #[cfg(windows)]
-pub use windows::*;
+pub use windows::{map, unmap};
 
 #[cfg(target_os = "linux")]
-pub use linux::*;
+pub use linux::{map, unmap};
+
+static ACTIVE: AtomicPtr<Jit<'static, BrainfuckFrontend>> = AtomicPtr::new(ptr::null_mut());
+
+fn handle_fault(
+    instruction_address: *const u8,
+    fault_address: *const u8,
+) -> Result<FaultResult, FaultError> {
+    match unsafe { ACTIVE.load(Ordering::Acquire).as_ref() } {
+        Some(jit) => jit.handle_fault(instruction_address, fault_address),
+        None => Ok(FaultResult::NotOurs),
+    }
+}
+
+pub fn install_fault_handler(jit: &Jit<'_, BrainfuckFrontend>) {
+    ACTIVE.store(ptr::from_ref(jit).cast_mut().cast(), Ordering::Release);
+
+    #[cfg(windows)]
+    windows::install();
+
+    #[cfg(target_os = "linux")]
+    linux::install();
+}
