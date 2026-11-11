@@ -1596,6 +1596,10 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
         let from = self.register(from)?;
         let to = self.register(to)?;
 
+        if from == to {
+            return Ok(());
+        }
+
         match class {
             RegisterClass::Integer => self.code.mov(GPR64[to], GPR64[from])?,
             RegisterClass::Float => self.code.movaps(XMM[to], XMM[from])?,

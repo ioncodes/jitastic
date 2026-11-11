@@ -130,7 +130,7 @@ impl FunctionBuilder {
     }
 
     pub fn iconst(&mut self, ty: Type, value: u64) -> Value {
-        assert!(ty.is_int_or_bool(), "expected integer or boolean type");
+        debug_assert!(ty.is_int_or_bool(), "expected integer or boolean type");
 
         let value = value & ty.mask();
 
@@ -299,12 +299,12 @@ impl FunctionBuilder {
     }
 
     pub fn binary(&mut self, opcode: Opcode, a: Value, b: Value) -> Value {
-        assert!(opcode.is_binary(), "expected binary opcode");
+        debug_assert!(opcode.is_binary(), "expected binary opcode");
 
         let ty = self.function.value_type(a);
 
-        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
-        assert!(
+        debug_assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+        debug_assert!(
             ty.is_int() || (ty == Type::Bool && opcode.is_bitwise()),
             "invalid binary operand type"
         );
@@ -328,8 +328,8 @@ impl FunctionBuilder {
 
     pub fn fcmp(&mut self, condition: crate::FloatCondition, a: Value, b: Value) -> Value {
         let ty = self.function.value_type(a);
-        assert!(ty.is_float(), "unsupported floating point type");
-        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+        debug_assert!(ty.is_float(), "unsupported floating point type");
+        debug_assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
         self.emit(
             Opcode::Fcmp,
             Type::Bool,
@@ -339,17 +339,17 @@ impl FunctionBuilder {
     }
 
     pub fn multiply_add(&mut self, opcode: Opcode, a: Value, b: Value, addend: Value) -> Value {
-        assert!(opcode.is_multiply_add(), "expected multiply-add opcode");
+        debug_assert!(opcode.is_multiply_add(), "expected multiply-add opcode");
         let ty = self.function.value_type(a);
-        assert!(ty.is_float(), "unsupported floating point type");
-        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
-        assert_eq!(ty, self.function.value_type(addend), "addend type mismatch");
+        debug_assert!(ty.is_float(), "unsupported floating point type");
+        debug_assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+        debug_assert_eq!(ty, self.function.value_type(addend), "addend type mismatch");
         self.emit(opcode, ty, [a, b, addend], 0)
     }
 
     pub fn float_unary(&mut self, opcode: Opcode, ty: Type, source: Value) -> Value {
         let from = self.function.value_type(source);
-        assert!(
+        debug_assert!(
             opcode.converts(from, ty),
             "invalid floating point unary operation"
         );
@@ -357,22 +357,22 @@ impl FunctionBuilder {
     }
 
     pub fn float_binary(&mut self, opcode: Opcode, a: Value, b: Value) -> Value {
-        assert!(
+        debug_assert!(
             opcode.is_float_binary(),
             "expected floating point binary opcode"
         );
         let ty = self.function.value_type(a);
-        assert!(
+        debug_assert!(
             ty.is_float() || ty.is_vector(),
             "unsupported floating point type"
         );
-        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+        debug_assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
         self.emit(opcode, ty, [a, b, Value::NONE], 0)
     }
 
     pub fn shuffle(&mut self, a: Value, b: Value, selector: u8) -> Value {
         for value in [a, b] {
-            assert!(
+            debug_assert!(
                 matches!(self.function.value_type(value), Type::F32 | Type::F32X4),
                 "shuffle operands must hold f32 lanes"
             );
@@ -387,7 +387,7 @@ impl FunctionBuilder {
     }
 
     pub fn extract_lane(&mut self, vector: Value, lane: u32) -> Value {
-        assert_eq!(
+        debug_assert_eq!(
             self.function.value_type(vector),
             Type::F32X4,
             "expected an f32x4 vector"
@@ -402,14 +402,14 @@ impl FunctionBuilder {
     }
 
     pub fn binary_flags(&mut self, opcode: Opcode, a: Value, b: Value) -> (Value, Value) {
-        assert!(
+        debug_assert!(
             opcode.is_binary() && opcode.supports_flags(),
             "unsupported flag producer"
         );
 
         let ty = self.function.value_type(a);
-        assert!(ty.is_int(), "expected integer operands");
-        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+        debug_assert!(ty.is_int(), "expected integer operands");
+        debug_assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
 
         let swap = opcode.is_commutative()
             && self.const_value(a).is_some()
@@ -432,16 +432,16 @@ impl FunctionBuilder {
     }
 
     pub fn ternary(&mut self, opcode: Opcode, a: Value, b: Value, carry: Value) -> Value {
-        assert!(
+        debug_assert!(
             matches!(opcode, Opcode::Iadc | Opcode::Isbc),
             "expected carry opcode"
         );
 
         let ty = self.function.value_type(a);
 
-        assert!(ty.is_int(), "expected integer operands");
-        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
-        assert_eq!(
+        debug_assert!(ty.is_int(), "expected integer operands");
+        debug_assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+        debug_assert_eq!(
             self.function.value_type(carry),
             Type::Bool,
             "expected boolean carry"
@@ -600,7 +600,7 @@ impl FunctionBuilder {
     pub fn bnot(&mut self, a: Value) -> Value {
         let ty = self.function.value_type(a);
 
-        assert!(ty.is_int_or_bool(), "expected integer or boolean type");
+        debug_assert!(ty.is_int_or_bool(), "expected integer or boolean type");
 
         if let Some(value) = self.const_value(a) {
             return self.iconst(ty, !value);
@@ -618,8 +618,8 @@ impl FunctionBuilder {
             (from, ty)
         };
 
-        assert!(narrow.is_int() && wide.is_int(), "expected integer types");
-        assert!(narrow.bits() < wide.bits(), "{opcode} width mismatch");
+        debug_assert!(narrow.is_int() && wide.is_int(), "expected integer types");
+        debug_assert!(narrow.bits() < wide.bits(), "{opcode} width mismatch");
 
         if let Some(value) = self.const_value(a) {
             let value = if opcode == Opcode::Sext {
@@ -649,7 +649,7 @@ impl FunctionBuilder {
     pub fn clz(&mut self, a: Value) -> Value {
         let ty = self.function.value_type(a);
 
-        assert!(ty.is_int(), "expected integer type");
+        debug_assert!(ty.is_int(), "expected integer type");
 
         if let Some(value) = self.const_value(a) {
             return self.iconst(
@@ -664,8 +664,8 @@ impl FunctionBuilder {
     pub fn icmp(&mut self, condition: Condition, a: Value, b: Value) -> Value {
         let ty = self.function.value_type(a);
 
-        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
-        assert!(ty.is_int_or_bool(), "expected integer or boolean type");
+        debug_assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+        debug_assert!(ty.is_int_or_bool(), "expected integer or boolean type");
 
         if let (Some(x), Some(y)) = (self.const_value(a), self.const_value(b)) {
             return self.bconst(condition.eval(x, y, ty.bits()));
@@ -714,12 +714,12 @@ impl FunctionBuilder {
     }
 
     pub fn test_flags(&mut self, flags: Value, condition: FlagCondition) -> Value {
-        assert_eq!(
+        debug_assert_eq!(
             self.function.value_type(flags),
             Type::Flags,
             "expected flags"
         );
-        assert!(
+        debug_assert!(
             self.function.instruction(flags).opcode.supports_flags(),
             "unsupported flag producer"
         );
@@ -746,7 +746,7 @@ impl FunctionBuilder {
     }
 
     pub fn select(&mut self, condition: Value, a: Value, b: Value) -> Value {
-        assert_eq!(
+        debug_assert_eq!(
             self.function.value_type(condition),
             Type::Bool,
             "expected boolean condition"
@@ -754,8 +754,8 @@ impl FunctionBuilder {
 
         let ty = self.function.value_type(a);
 
-        assert_ne!(ty, Type::Void, "expected a value");
-        assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
+        debug_assert_ne!(ty, Type::Void, "expected a value");
+        debug_assert_eq!(ty, self.function.value_type(b), "operand type mismatch");
 
         match self.const_value(condition) {
             Some(value) => return if value != 0 { a } else { b },
@@ -909,7 +909,7 @@ impl FunctionBuilder {
         function: HostFunctionId,
         arguments: &[Value],
     ) -> Option<Value> {
-        assert_eq!(
+        debug_assert_eq!(
             self.function.value_type(condition),
             Type::Bool,
             "expected boolean condition"
@@ -997,7 +997,7 @@ impl FunctionBuilder {
     }
 
     pub fn exit_if(&mut self, condition: Value) {
-        assert_eq!(
+        debug_assert_eq!(
             self.function.value_type(condition),
             Type::Bool,
             "expected boolean condition"
@@ -1029,7 +1029,7 @@ impl FunctionBuilder {
     }
 
     pub fn jump_if(&mut self, condition: Value, target: impl Location) {
-        assert_eq!(
+        debug_assert_eq!(
             self.function.value_type(condition),
             Type::Bool,
             "expected boolean condition"

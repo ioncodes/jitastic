@@ -85,7 +85,7 @@ impl FunctionBuilder {
     }
 
     pub fn not(&mut self, predicate: Value) -> Value {
-        assert_eq!(
+        debug_assert_eq!(
             self.function.value_type(predicate),
             Type::Bool,
             "expected predicate"
@@ -117,7 +117,7 @@ impl FunctionBuilder {
 
     pub fn test_bits(&mut self, value: Value, mask: u64) -> Value {
         let ty = self.function.value_type(value);
-        assert!(ty.is_int(), "expected integer bits");
+        debug_assert!(ty.is_int(), "expected integer bits");
         let mask = mask & ty.mask();
 
         if self.optimizations.packed_bits {
@@ -155,8 +155,8 @@ impl FunctionBuilder {
 
     pub fn insert_bits(&mut self, base: Value, positioned_value: Value, mask: u64) -> Value {
         let ty = self.function.value_type(base);
-        assert!(ty.is_int(), "expected integer bits");
-        assert_eq!(
+        debug_assert!(ty.is_int(), "expected integer bits");
+        debug_assert_eq!(
             ty,
             self.function.value_type(positioned_value),
             "bit insertion type mismatch"

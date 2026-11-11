@@ -973,14 +973,36 @@ impl Lowerer {
                     }
 
                     let condition = self.condition(function, instruction.select_cond())?;
+                    let destination = result.expect("typed instructions have a result");
+                    let constants = (function.const_value(a), function.const_value(b));
 
-                    Some(Instruction::Select {
-                        bits: self.bits(instruction.ty)?,
-                        destination: result.expect("typed instructions have a result"),
-                        condition,
-                        on_true: self.register(function, a)?,
-                        on_false: self.register(function, b)?,
-                    })
+                    match (condition, constants) {
+                        (Predicate::Compare(comparison), (Some(1), Some(0)))
+                            if instruction.ty.is_int() =>
+                        {
+                            Some(Instruction::Compare {
+                                comparison,
+                                destination,
+                            })
+                        }
+                        (Predicate::Compare(mut comparison), (Some(0), Some(1)))
+                            if instruction.ty.is_int() =>
+                        {
+                            comparison.condition = comparison.condition.inverted();
+
+                            Some(Instruction::Compare {
+                                comparison,
+                                destination,
+                            })
+                        }
+                        (condition, _) => Some(Instruction::Select {
+                            bits: self.bits(instruction.ty)?,
+                            destination,
+                            condition,
+                            on_true: self.register(function, a)?,
+                            on_false: self.register(function, b)?,
+                        }),
+                    }
                 }
                 Opcode::LoadHost | Opcode::StoreHost => {
                     let load = instruction.opcode == Opcode::LoadHost;
