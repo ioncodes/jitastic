@@ -2,14 +2,14 @@ use std::fmt;
 
 use jit_gir::{
     Condition, Effects, Endian, FlagCondition, Function, Guest, InstructionId, Opcode,
-    Optimizations, Type, Value,
+    Optimizations, Slot, SlotSet, Type, Value,
 };
 use jit_mir::{MachineFunction, RegisterClass, VirtualRegister};
 use jit_rt::MemoryAccess;
 
 use crate::{
     BinaryOperation, CallingConvention, CarryOperation, Comparison, ContextSlot, FlagValue,
-    Instruction, PinnedField, Predicate, Source,
+    Instruction, PinnedField, Predicate, Source, StateField, StateStore, StoreValue,
 };
 
 extern "C" fn multiply_add_single<const SUBTRACT: bool>(left: u32, right: u32, addend: u32) -> u32 {
@@ -72,6 +72,8 @@ pub struct Lowerer {
     live: Vec<bool>,
     last_use: Vec<usize>,
     current: usize,
+    stores: Vec<StateStore>,
+    store_condition: Option<Value>,
 }
 
 impl Default for Lowerer {
@@ -106,6 +108,8 @@ impl Lowerer {
             live: Vec::new(),
             last_use: Vec::new(),
             current: 0,
+            stores: Vec::new(),
+            store_condition: None,
         }
     }
 
@@ -119,6 +123,8 @@ impl Lowerer {
         guest: &Guest,
     ) -> Result<&mut MachineFunction<Instruction>, LowerError> {
         self.current = 0;
+        self.stores.clear();
+        self.store_condition = None;
 
         self.slot_pins.clear();
 
@@ -342,30 +348,53 @@ impl Lowerer {
         }
     }
 
+    fn pinned_fields(&self, slots: SlotSet) -> Vec<PinnedField> {
+        self.slot_pins
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| slots.contains(Slot(index as u16)))
+            .filter_map(|(_, &field)| field)
+            .collect()
+    }
+
     fn callback(&mut self, function: &Function, index: usize, call: Instruction, effects: Effects) {
-        if effects.reads_state {
-            for &field in &self.pinned {
-                self.function
-                    .instructions
-                    .push(Instruction::FlushPinned { field });
-            }
+        let reads = if effects.may_exit {
+            SlotSet::all()
+        } else {
+            effects.reads
+        };
+
+        for field in self.pinned_fields(reads) {
+            self.function
+                .instructions
+                .push(Instruction::FlushPinned { field });
         }
 
-        if effects.writes_state {
-            for position in 0..self.pinned.len() {
-                self.materialize_reads(function, self.pinned[position], index);
-            }
+        let reloaded = self.pinned_fields(effects.writes);
+
+        for &field in &reloaded {
+            self.materialize_reads(function, field, index);
         }
 
         self.push(function, index, call);
 
-        if effects.writes_state {
-            for &field in &self.pinned {
-                self.function
-                    .instructions
-                    .push(Instruction::ReloadPinned { field });
-            }
+        for field in reloaded {
+            self.function
+                .instructions
+                .push(Instruction::ReloadPinned { field });
         }
+    }
+
+    fn take_stores(&mut self, condition: Value) -> Result<Vec<StateStore>, LowerError> {
+        if !self.stores.is_empty() && self.store_condition != Some(condition) {
+            return Err(
+                self.error("set_state_if condition differs from its conditional instruction")
+            );
+        }
+
+        self.store_condition = None;
+
+        Ok(std::mem::take(&mut self.stores))
     }
 
     fn push(&mut self, function: &Function, index: usize, lowered: Instruction) {
@@ -491,6 +520,16 @@ impl Lowerer {
                 continue;
             }
 
+            if !self.stores.is_empty()
+                && !instruction.opcode.is_pure()
+                && !matches!(
+                    instruction.opcode,
+                    Opcode::SetStateIf | Opcode::CallIf | Opcode::ExitIf
+                )
+            {
+                return Err(self.error("set_state_if must precede a conditional call or exit"));
+            }
+
             let pinned_read = instruction.opcode == Opcode::GetState
                 && self
                     .slot_pins
@@ -572,6 +611,44 @@ impl Lowerer {
                         }
                     }
                 }
+                Opcode::SetStateIf => {
+                    let Some(slot) = guest.layout.slots.get(instruction.imm as usize) else {
+                        return Err(self.error("slot index out of range"));
+                    };
+
+                    self.bits(slot.ty)?;
+
+                    if self.value_type(function, a)? != slot.ty {
+                        return Err(self.error("set_state_if type mismatch"));
+                    }
+
+                    if self.store_condition.is_some_and(|condition| condition != b) {
+                        return Err(self.error("set_state_if conditions differ"));
+                    }
+
+                    let offset = i32::try_from(slot.offset)
+                        .map_err(|_| self.error("context offset exceeds signed displacement"))?;
+                    let field = match self.slot_pins[instruction.imm as usize] {
+                        Some(field) => {
+                            self.materialize_reads(function, field, index);
+
+                            StateField::Pinned(field)
+                        }
+                        None => StateField::Context(ContextSlot {
+                            offset,
+                            bits: slot.size * 8,
+                        }),
+                    };
+                    let value = match function.const_value(a) {
+                        Some(constant) => StoreValue::Constant(constant),
+                        None => StoreValue::Register(self.register(function, a)?),
+                    };
+
+                    self.store_condition = Some(b);
+                    self.stores.push(StateStore { field, value });
+
+                    None
+                }
                 Opcode::Udiv | Opcode::Sdiv => {
                     if !matches!(instruction.ty, Type::I32 | Type::I64)
                         || self.value_type(function, a)? != instruction.ty
@@ -650,7 +727,6 @@ impl Lowerer {
                         };
                         let returned = self.new_register();
                         self.function.instructions.push(Instruction::Call {
-                            condition: None,
                             name: "multiply_add",
                             address,
                             arguments,
@@ -1166,9 +1242,11 @@ impl Lowerer {
                         return Err(self.error("unsupported host return type"));
                     }
 
-                    let context = self.new_register();
                     let mut registers = Vec::with_capacity(arguments.len() + 1);
-                    registers.push(context);
+
+                    if instruction.opcode == Opcode::Call {
+                        registers.push(self.new_register());
+                    }
 
                     for (&argument, &ty) in arguments.iter().zip(&target.parameters) {
                         let supported = matches!(ty, Type::I32 | Type::I64);
@@ -1180,30 +1258,49 @@ impl Lowerer {
                         registers.push(self.register(function, argument)?);
                     }
 
-                    self.function
-                        .instructions
-                        .push(Instruction::ContextAddress {
-                            destination: context,
-                        });
+                    if instruction.opcode == Opcode::Call {
+                        self.function
+                            .instructions
+                            .push(Instruction::ContextAddress {
+                                destination: registers[0],
+                            });
 
-                    let condition = if instruction.opcode == Opcode::CallIf {
-                        if self.value_type(function, a)? != Type::Bool {
-                            return Err(self.error("invalid conditional call"));
-                        }
-                        Some(self.register(function, a)?)
+                        let call = Instruction::Call {
+                            name: target.name,
+                            address: target.address,
+                            arguments: registers,
+                            destination: result,
+                            return_bits: target.return_type.bits(),
+                            convention: self.convention,
+                        };
+                        self.callback(function, index, call, target.effects);
                     } else {
-                        None
-                    };
-                    let call = Instruction::Call {
-                        condition,
-                        name: target.name,
-                        address: target.address,
-                        arguments: registers,
-                        destination: result,
-                        return_bits: target.return_type.bits(),
-                        convention: self.convention,
-                    };
-                    self.callback(function, index, call, target.effects);
+                        let reads = if target.effects.may_exit {
+                            SlotSet::all()
+                        } else {
+                            target.effects.reads
+                        };
+                        let flushed = self.pinned_fields(reads);
+                        let reloaded = self.pinned_fields(target.effects.writes);
+
+                        for &field in &reloaded {
+                            self.materialize_reads(function, field, index);
+                        }
+
+                        let call = Instruction::CallIf {
+                            condition: self.condition(function, a)?,
+                            name: target.name,
+                            address: target.address,
+                            arguments: registers,
+                            destination: result,
+                            return_bits: target.return_type.bits(),
+                            convention: self.convention,
+                            stores: self.take_stores(a)?,
+                            flushed,
+                            reloaded,
+                        };
+                        self.push(function, index, call);
+                    }
 
                     None
                 }
@@ -1212,6 +1309,7 @@ impl Lowerer {
                 }),
                 Opcode::ExitIf => Some(Instruction::ReturnIf {
                     condition: self.condition(function, a)?,
+                    stores: self.take_stores(a)?,
                 }),
                 Opcode::Exit => {
                     if index + 1 != function.instructions.len() {

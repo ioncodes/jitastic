@@ -1,7 +1,8 @@
 use std::fmt;
 
 use crate::{
-    Allocation, Edit, MachineFunction, MachineInstruction, Operand, PhysicalRegister, SpillSlot,
+    Allocation, Edit, Location, MachineFunction, MachineInstruction, Operand, PhysicalRegister,
+    SpillSlot,
 };
 
 pub trait Emitter<I: MachineInstruction> {
@@ -11,6 +12,7 @@ pub trait Emitter<I: MachineInstruction> {
         &mut self,
         instruction: &I,
         registers: &[PhysicalRegister],
+        locations: &[Location],
     ) -> Result<(), Self::Error>;
 
     fn emit_move(
@@ -65,9 +67,15 @@ pub fn emit<I: MachineInstruction, E: Emitter<I>>(
     for (index, instruction) in function.instructions.iter().enumerate() {
         let registers = allocation.registers(index);
         let mut position = 0;
+        let mut anywhere = 0;
         let mut valid = true;
 
         instruction.operands(|operand| {
+            if matches!(operand, Operand::Anywhere(_)) {
+                anywhere += 1;
+                return;
+            }
+
             let register = operand.register();
             let class = function.registers.get(register.index()).copied();
 
@@ -87,7 +95,7 @@ pub fn emit<I: MachineInstruction, E: Emitter<I>>(
             position += 1;
         });
 
-        if !valid || position != registers.len() {
+        if !valid || position != registers.len() || anywhere != allocation.locations(index).len() {
             return Err(EmitError::InvalidAllocation {
                 instruction: Some(index),
             });
@@ -105,7 +113,11 @@ pub fn emit<I: MachineInstruction, E: Emitter<I>>(
         }
 
         emitter
-            .emit_instruction(instruction, allocation.registers(index))
+            .emit_instruction(
+                instruction,
+                allocation.registers(index),
+                allocation.locations(index),
+            )
             .map_err(EmitError::Backend)?;
     }
 

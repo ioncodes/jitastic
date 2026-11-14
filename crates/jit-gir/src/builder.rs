@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 use crate::ir::sign_extend;
 use crate::{
-    Call, Condition, Effects, FlagCondition, Function, Guest, GuestLayout, GuestMemory,
-    HostFunctionId, HostFunctions, InstructionId, Location, Opcode, Optimizations, Simplified,
-    Slot, SlotSet, Type, Value,
+    Call, Condition, FlagCondition, Function, Guest, GuestLayout, GuestMemory, HostFunctionId,
+    HostFunctions, InstructionId, Location, Opcode, Optimizations, Simplified, Slot, SlotSet, Type,
+    Value,
 };
 
 const FITS_DEPTH: u32 = 4;
@@ -260,6 +260,19 @@ impl FunctionBuilder {
                 Opcode::SetState,
                 Type::Void,
                 [value, Value::NONE, Value::NONE],
+                slot.0.into(),
+            );
+        }
+    }
+
+    fn write_slots_if(&mut self, condition: Value, written: SlotSet) {
+        for slot in written.iter() {
+            let value = self.cache[slot.index()].expect("dirty slot has a cached value");
+
+            self.emit(
+                Opcode::SetStateIf,
+                Type::Void,
+                [value, condition, Value::NONE],
                 slot.0.into(),
             );
         }
@@ -956,12 +969,19 @@ impl FunctionBuilder {
 
         let return_type = host_function.return_type;
         let effects = host_function.effects;
+        let reads = if effects.may_exit {
+            SlotSet::all()
+        } else {
+            effects.reads
+        };
 
         self.flush_memory();
         self.cached = None;
+        self.write_slots(self.dirty.intersection(effects.writes));
 
-        if effects != Effects::NONE {
-            self.write_back(false);
+        match condition {
+            Some(condition) => self.write_slots_if(condition, self.dirty.intersection(reads)),
+            None => self.write_slots(self.dirty.intersection(reads)),
         }
 
         let index = u32::try_from(self.function.calls.len()).expect("too many calls");
@@ -989,9 +1009,13 @@ impl FunctionBuilder {
             index,
         );
 
-        if effects.writes_state {
-            self.cache.fill(None);
+        for (index, cached) in self.cache.iter_mut().enumerate() {
+            if effects.writes.contains(Slot(index as u16)) {
+                *cached = None;
+            }
         }
+
+        self.assumed = self.assumed.difference(effects.writes);
 
         (return_type != Type::Void).then_some(value)
     }
@@ -1007,7 +1031,8 @@ impl FunctionBuilder {
             return;
         }
 
-        self.write_back(false);
+        self.flush_memory();
+        self.write_slots_if(condition, self.dirty);
         self.emit(
             Opcode::ExitIf,
             Type::Void,

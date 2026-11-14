@@ -23,6 +23,7 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
             }
             | Instruction::ReturnIf {
                 condition: Predicate::Compare(comparison),
+                ..
             } if comparison.right == Source::Immediate(0)
                 && matches!(comparison.condition, Condition::Eq | Condition::Ne) =>
             {

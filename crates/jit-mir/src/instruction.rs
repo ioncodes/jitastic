@@ -5,6 +5,7 @@ use crate::{PhysicalRegister, RegisterSet, VirtualRegister};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operand {
     Use(VirtualRegister),
+    Anywhere(VirtualRegister),
     Definition(VirtualRegister),
     Reuse {
         register: VirtualRegister,
@@ -24,6 +25,7 @@ impl Operand {
     pub const fn register(self) -> VirtualRegister {
         match self {
             Self::Use(register)
+            | Self::Anywhere(register)
             | Self::Definition(register)
             | Self::Reuse { register, .. }
             | Self::FixedUse { register, .. }
@@ -32,7 +34,10 @@ impl Operand {
     }
 
     pub const fn is_use(self) -> bool {
-        matches!(self, Self::Use(_) | Self::FixedUse { .. })
+        matches!(
+            self,
+            Self::Use(_) | Self::Anywhere(_) | Self::FixedUse { .. }
+        )
     }
 
     pub const fn fixed_register(self) -> Option<PhysicalRegister> {

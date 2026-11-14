@@ -26,6 +26,7 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
             }
             | Instruction::ReturnIf {
                 condition: Predicate::Compare(comparison),
+                ..
             }
             | Instruction::JumpIf {
                 condition: Predicate::Compare(comparison),
@@ -37,7 +38,7 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
         if let Some((test, predicate)) = find_flags_test(function, index, comparison) {
             match &mut function.instructions[index] {
                 Instruction::Select { condition, .. }
-                | Instruction::ReturnIf { condition }
+                | Instruction::ReturnIf { condition, .. }
                 | Instruction::JumpIf { condition, .. } => *condition = predicate,
                 _ => unreachable!(),
             }
@@ -81,7 +82,8 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
                 Instruction::StoreDirect { .. }
                 | Instruction::StoreMemory { .. }
                 | Instruction::LoadMemory { .. }
-                | Instruction::Call { .. } => break,
+                | Instruction::Call { .. }
+                | Instruction::CallIf { .. } => break,
                 _ => {}
             }
         }

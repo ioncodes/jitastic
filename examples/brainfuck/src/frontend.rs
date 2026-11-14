@@ -4,7 +4,7 @@ use std::mem::offset_of;
 
 use jit_gir::{
     Condition, Effects, Endian, Frontend, FunctionBuilder, Guest, GuestLayoutBuilder, GuestMem,
-    GuestMemory, HostFunctionId, HostFunctions, Opcode, Slot, Type,
+    GuestMemory, HostFunctionId, HostFunctions, Opcode, Slot, SlotSet, Type,
 };
 
 pub const TAPE_SIZE: u32 = 65_536;
@@ -76,7 +76,7 @@ impl BrainfuckFrontend {
         let pc = layout.add_slot("pc", Type::I64, offset_of!(Context, pc));
 
         let effects = Effects {
-            reads_state: true,
+            reads: SlotSet::all(),
             ..Effects::NONE
         };
 

@@ -1,25 +1,25 @@
 use std::fmt::{self, Write as _};
 
 use crate::ir::write_joined;
-use crate::{HostFunctionId, Type};
+use crate::{HostFunctionId, SlotSet, Type};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Effects {
-    pub reads_state: bool,
-    pub writes_state: bool,
+    pub reads: SlotSet,
+    pub writes: SlotSet,
     pub may_exit: bool,
 }
 
 impl Effects {
     pub const NONE: Effects = Effects {
-        reads_state: false,
-        writes_state: false,
+        reads: SlotSet::empty(),
+        writes: SlotSet::empty(),
         may_exit: false,
     };
 
     pub const ALL: Effects = Effects {
-        reads_state: true,
-        writes_state: true,
+        reads: SlotSet::all(),
+        writes: SlotSet::all(),
         may_exit: true,
     };
 }
@@ -164,18 +164,18 @@ impl fmt::Display for HostFunctions {
 
         for (function, signature) in self.functions.iter().zip(&signatures) {
             let Effects {
-                reads_state,
-                writes_state,
+                reads,
+                writes,
                 may_exit,
             } = function.effects;
 
             let mut effects = Vec::new();
 
-            if reads_state {
+            if !reads.is_empty() {
                 effects.push("reads_state");
             }
 
-            if writes_state {
+            if !writes.is_empty() {
                 effects.push("writes_state");
             }
 

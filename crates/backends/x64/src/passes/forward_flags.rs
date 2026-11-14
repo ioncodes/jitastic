@@ -86,6 +86,7 @@ fn forward(instruction: &mut Instruction, flags: VirtualRegister) -> bool {
         }
         | Instruction::ReturnIf {
             condition: Predicate::Flags { value, .. },
+            ..
         }
         | Instruction::JumpIf {
             condition: Predicate::Flags { value, .. },

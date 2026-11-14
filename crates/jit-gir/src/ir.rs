@@ -24,6 +24,7 @@ pub enum Opcode {
     Fms,
     GetState,
     SetState,
+    SetStateIf,
     Iadd,
     Isub,
     Imul,
@@ -86,6 +87,7 @@ impl Opcode {
             Opcode::Fms => "fms",
             Opcode::GetState => "get_state",
             Opcode::SetState => "set_state",
+            Opcode::SetStateIf => "set_state_if",
             Opcode::Iadd => "iadd",
             Opcode::Isub => "isub",
             Opcode::Imul => "imul",
@@ -297,6 +299,7 @@ impl Opcode {
             | Opcode::Select
             | Opcode::Store
             | Opcode::StoreHost
+            | Opcode::SetStateIf
             | Opcode::Shuffle => 2,
             Opcode::Iadc | Opcode::Isbc | Opcode::Fma | Opcode::Fms => 3,
         }
@@ -870,6 +873,7 @@ impl Function {
             Opcode::Iconst => write!(out, " {imm}"),
             Opcode::GetState => write!(out, " slot{imm}"),
             Opcode::SetState => write!(out, " slot{imm}, {a}"),
+            Opcode::SetStateIf => write!(out, " {b}, slot{imm}, {a}"),
             Opcode::Fadd
             | Opcode::Fsub
             | Opcode::Fmul

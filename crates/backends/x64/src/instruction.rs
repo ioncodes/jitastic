@@ -224,6 +224,46 @@ pub struct PinnedField {
     pub register: PhysicalRegister,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateField {
+    Context(ContextSlot),
+    Pinned(PinnedField),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreValue {
+    Register(VirtualRegister),
+    Constant(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateStore {
+    pub field: StateField,
+    pub value: StoreValue,
+}
+
+impl StateStore {
+    fn operands(&self, visit: &mut impl FnMut(Operand)) {
+        if let StoreValue::Register(register) = self.value {
+            visit(Operand::Anywhere(register));
+        }
+    }
+}
+
+impl fmt::Display for StateStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.field {
+            StateField::Context(slot) => write!(f, "[context + {}].{}", slot.offset, slot.bits)?,
+            StateField::Pinned(field) => f.write_str(register_name(field.register))?,
+        }
+
+        match self.value {
+            StoreValue::Register(register) => write!(f, " = {register}"),
+            StoreValue::Constant(value) => write!(f, " = 0x{value:x}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Instruction {
     Divide {
@@ -397,7 +437,6 @@ pub enum Instruction {
         bits: u32,
     },
     Call {
-        condition: Option<VirtualRegister>,
         name: &'static str,
         address: usize,
         arguments: Vec<VirtualRegister>,
@@ -405,8 +444,21 @@ pub enum Instruction {
         return_bits: u32,
         convention: CallingConvention,
     },
+    CallIf {
+        condition: Predicate,
+        name: &'static str,
+        address: usize,
+        arguments: Vec<VirtualRegister>,
+        destination: Option<VirtualRegister>,
+        return_bits: u32,
+        convention: CallingConvention,
+        stores: Vec<StateStore>,
+        flushed: Vec<PinnedField>,
+        reloaded: Vec<PinnedField>,
+    },
     ReturnIf {
         condition: Predicate,
+        stores: Vec<StateStore>,
     },
     Return,
     JumpIf {
@@ -446,6 +498,11 @@ impl Instruction {
             }
             | Self::ReturnIf {
                 condition: Predicate::Flags { value, .. },
+                ..
+            }
+            | Self::CallIf {
+                condition: Predicate::Flags { value, .. },
+                ..
             }
             | Self::JumpIf {
                 condition: Predicate::Flags { value, .. },
@@ -728,7 +785,6 @@ impl MachineInstruction for Instruction {
                 });
             }
             Self::Call {
-                condition,
                 ref arguments,
                 destination,
                 convention,
@@ -742,9 +798,6 @@ impl MachineInstruction for Instruction {
                             .expect("too many register arguments"),
                     });
                 }
-                if let Some(condition) = condition {
-                    visit(Operand::Use(condition));
-                }
 
                 if let Some(register) = destination {
                     visit(Operand::FixedDefinition {
@@ -753,7 +806,38 @@ impl MachineInstruction for Instruction {
                     });
                 }
             }
-            Self::ReturnIf { condition } | Self::JumpIf { condition, .. } => {
+            Self::CallIf {
+                condition,
+                ref arguments,
+                destination,
+                ref stores,
+                ..
+            } => {
+                condition.operands(&mut visit);
+
+                for &register in arguments {
+                    visit(Operand::Anywhere(register));
+                }
+
+                for store in stores {
+                    store.operands(&mut visit);
+                }
+
+                if let Some(register) = destination {
+                    visit(Operand::Definition(register));
+                }
+            }
+            Self::ReturnIf {
+                condition,
+                ref stores,
+            } => {
+                condition.operands(&mut visit);
+
+                for store in stores {
+                    store.operands(&mut visit);
+                }
+            }
+            Self::JumpIf { condition, .. } => {
                 condition.operands(&mut visit);
             }
             Self::JumpIfMemory { address, .. } => visit(Operand::Use(address)),
@@ -780,6 +864,14 @@ const REGISTER_NAMES: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
     "r14", "r15",
 ];
+
+fn write_stores(f: &mut fmt::Formatter<'_>, stores: &[StateStore]) -> fmt::Result {
+    for store in stores {
+        write!(f, ", {store}")?;
+    }
+
+    Ok(())
+}
 
 fn register_name(register: PhysicalRegister) -> &'static str {
     REGISTER_NAMES[register.number() as usize]
@@ -1020,7 +1112,6 @@ impl fmt::Display for Instruction {
                 bits,
             } => write!(f, "{destination} = clz{bits} {source}"),
             Self::Call {
-                condition,
                 name,
                 arguments,
                 destination,
@@ -1031,13 +1122,7 @@ impl fmt::Display for Instruction {
                     write!(f, "{destination}:rax = ")?;
                 }
 
-                if let Some(condition) = condition {
-                    write!(f, "call_if {condition} ")?;
-                } else {
-                    f.write_str("call ")?;
-                }
-
-                write!(f, "@{name}(")?;
+                write!(f, "call @{name}(")?;
 
                 for (index, argument) in arguments.iter().enumerate() {
                     if index != 0 {
@@ -1052,7 +1137,35 @@ impl fmt::Display for Instruction {
 
                 f.write_str(")")
             }
-            Self::ReturnIf { condition } => write!(f, "ret_if {condition}"),
+            Self::CallIf {
+                condition,
+                name,
+                arguments,
+                destination,
+                stores,
+                ..
+            } => {
+                if let Some(destination) = destination {
+                    write!(f, "{destination} = ")?;
+                }
+
+                write!(f, "call_if {condition} @{name}(")?;
+
+                for (index, argument) in arguments.iter().enumerate() {
+                    if index != 0 {
+                        f.write_str(", ")?;
+                    }
+
+                    write!(f, "{argument}")?;
+                }
+
+                f.write_str(")")?;
+                write_stores(f, stores)
+            }
+            Self::ReturnIf { condition, stores } => {
+                write!(f, "ret_if {condition}")?;
+                write_stores(f, stores)
+            }
             Self::Return => write!(f, "ret"),
             Self::JumpIf {
                 condition, target, ..

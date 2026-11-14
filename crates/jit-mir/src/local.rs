@@ -22,6 +22,12 @@ impl fmt::Display for SpillSlot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Location {
+    Register(PhysicalRegister),
+    Spill(SpillSlot),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edit {
     Move {
         from: PhysicalRegister,
@@ -40,6 +46,7 @@ pub enum Edit {
 #[derive(Clone, Debug)]
 struct InstructionAllocation {
     registers: Range<usize>,
+    locations: Range<usize>,
     edits: Range<usize>,
 }
 
@@ -47,6 +54,7 @@ struct InstructionAllocation {
 pub struct Allocation {
     instructions: Vec<InstructionAllocation>,
     registers: Vec<PhysicalRegister>,
+    locations: Vec<Location>,
     edits: Vec<Edit>,
     spill_slots: Vec<RegisterClass>,
 }
@@ -55,6 +63,7 @@ impl Allocation {
     pub fn clear(&mut self) {
         self.instructions.clear();
         self.registers.clear();
+        self.locations.clear();
         self.edits.clear();
         self.spill_slots.clear();
     }
@@ -65,6 +74,10 @@ impl Allocation {
 
     pub fn registers(&self, instruction: usize) -> &[PhysicalRegister] {
         &self.registers[self.instructions[instruction].registers.clone()]
+    }
+
+    pub fn locations(&self, instruction: usize) -> &[Location] {
+        &self.locations[self.instructions[instruction].locations.clone()]
     }
 
     pub fn edits(&self, instruction: usize) -> &[Edit] {
@@ -238,7 +251,9 @@ impl LocalAllocator {
 
                     if let Operand::Reuse { input, .. } = operand {
                         if !earlier.get(input).is_some_and(|input| {
-                            input.is_use() && function.registers[input.register().index()] == class
+                            input.is_use()
+                                && !matches!(input, Operand::Anywhere(_))
+                                && function.registers[input.register().index()] == class
                         }) {
                             return Err(
                                 self.error("reuse must name an earlier input of the same class")
@@ -527,11 +542,33 @@ impl LocalAllocator {
                 }
             }
 
+            let location_start = allocation.locations.len();
+
+            for offset in 0..range.len() {
+                let Operand::Anywhere(register) = self.operands[range.start + offset] else {
+                    continue;
+                };
+
+                let placement = self.placements[register.index()];
+                let location = match (placement.position, placement.spill) {
+                    (Some(position), _) => Location::Register(self.physicals[position].register),
+                    (None, Some(slot)) => Location::Spill(slot),
+                    (None, None) => {
+                        return Err(self.error(format!("{register} has no available definition")));
+                    }
+                };
+
+                allocation.locations.push(location);
+            }
+
             for offset in 0..range.len() {
                 let operand = self.operands[range.start + offset];
                 let register = operand.register();
 
-                if operand.is_use() && self.liveness[register.index()].last_use == Some(index) {
+                if operand.is_use()
+                    && !matches!(operand, Operand::Anywhere(_))
+                    && self.liveness[register.index()].last_use == Some(index)
+                {
                     self.release(register, function.registers[register.index()]);
                 }
             }
@@ -601,22 +638,29 @@ impl LocalAllocator {
 
             let register_start = allocation.registers.len();
 
-            for position in &self.assignments {
-                allocation
-                    .registers
-                    .push(self.physicals[position.unwrap()].register);
+            for (offset, position) in self.assignments.iter().enumerate() {
+                if !matches!(self.operands[range.start + offset], Operand::Anywhere(_)) {
+                    allocation
+                        .registers
+                        .push(self.physicals[position.unwrap()].register);
+                }
             }
 
             allocation.instructions.push(InstructionAllocation {
                 registers: register_start..allocation.registers.len(),
+                locations: location_start..allocation.locations.len(),
                 edits: edit_start..allocation.edits.len(),
             });
 
             for offset in 0..range.len() {
                 let operand = self.operands[range.start + offset];
                 let register = operand.register();
+                let released = match operand {
+                    Operand::Anywhere(_) => self.liveness[register.index()].last_use == Some(index),
+                    _ => !operand.is_use() && self.liveness[register.index()].last_use.is_none(),
+                };
 
-                if !operand.is_use() && self.liveness[register.index()].last_use.is_none() {
+                if released {
                     self.release(register, function.registers[register.index()]);
                 }
             }

@@ -21,6 +21,7 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
             }
             | Instruction::ReturnIf {
                 condition: Predicate::Compare(comparison),
+                ..
             }
             | Instruction::JumpIf {
                 condition: Predicate::Compare(comparison),

@@ -147,6 +147,10 @@ impl SlotSet {
         *self = Self::empty();
     }
 
+    pub fn is_empty(self) -> bool {
+        self == Self::empty()
+    }
+
     pub fn union(self, other: Self) -> Self {
         SlotSet(std::array::from_fn(|i| self.0[i] | other.0[i]))
     }

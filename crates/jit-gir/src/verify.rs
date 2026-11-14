@@ -47,14 +47,22 @@ pub fn verify(function: &Function, guest: &Guest) -> Result<(), VerifyError> {
     }
 
     let mut stored = SlotSet::empty();
+    let mut deferred = None;
 
     for (index, instruction) in function.instructions.iter().enumerate() {
-        check_instruction(function, guest, instruction, index, last, &mut stored).map_err(
-            |message| VerifyError {
-                instruction: index as u32,
-                message,
-            },
-        )?;
+        check_instruction(
+            function,
+            guest,
+            instruction,
+            index,
+            last,
+            &mut stored,
+            &mut deferred,
+        )
+        .map_err(|message| VerifyError {
+            instruction: index as u32,
+            message,
+        })?;
     }
 
     Ok(())
@@ -83,10 +91,32 @@ fn check_instruction(
     index: usize,
     last: usize,
     stored: &mut SlotSet,
+    deferred: &mut Option<Value>,
 ) -> Result<(), String> {
     let layout = &guest.layout;
     let host = &guest.host_functions;
     let opcode = instruction.opcode;
+
+    match opcode {
+        Opcode::SetStateIf => {
+            if deferred.is_some_and(|condition| condition != instruction.args[1]) {
+                bail!("set_state_if conditions differ before the conditional instruction");
+            }
+
+            *deferred = Some(instruction.args[1]);
+        }
+        Opcode::CallIf | Opcode::ExitIf => {
+            if deferred.is_some_and(|condition| condition != instruction.args[0]) {
+                bail!("set_state_if condition differs from {opcode}");
+            }
+
+            *deferred = None;
+        }
+        _ if deferred.is_some() && !opcode.is_pure() => {
+            bail!("set_state_if must directly precede a conditional call or exit");
+        }
+        _ => {}
+    }
 
     let unused_args = &instruction.args[opcode.num_args()..];
 
@@ -162,13 +192,17 @@ fn check_instruction(
                 bail!("get_state of {} after set_state", slot.name);
             }
         }
-        Opcode::SetState => {
+        Opcode::SetState | Opcode::SetStateIf => {
             let Some(slot) = layout.slots.get(instruction.imm as usize) else {
                 bail!("slot out of range");
             };
 
             if instruction.ty != Type::Void || ty(0) != slot.ty {
-                bail!("set_state type mismatch");
+                bail!("{opcode} type mismatch");
+            }
+
+            if opcode == Opcode::SetStateIf && ty(1) != Type::Bool {
+                bail!("set_state_if condition must be boolean");
             }
 
             stored.insert(instruction.slot());
@@ -373,9 +407,7 @@ fn check_instruction(
                 bail!("call return type mismatch");
             }
 
-            if host_function.effects.writes_state {
-                stored.clear();
-            }
+            *stored = stored.difference(host_function.effects.writes);
         }
         opcode if opcode.is_terminator() && index != last => {
             bail!("{opcode} is not the last instruction")

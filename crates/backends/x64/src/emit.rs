@@ -5,8 +5,8 @@ use iced_x86::code_asm::*;
 use iced_x86::{Code, Encoder, IcedError};
 use jit_gir::{Condition, FlagCondition};
 use jit_mir::{
-    Allocation, Edit, Emitter, MachineFunction, PhysicalRegister, RegisterClass, RegisterSet,
-    SpillSlot,
+    Allocation, Edit, Emitter, Location, MachineFunction, PhysicalRegister, RegisterClass,
+    RegisterSet, SpillSlot,
 };
 use jit_rt::MemoryAccessCallbacks;
 
@@ -17,7 +17,7 @@ use crate::link::{
 use crate::stub::direct_access;
 use crate::{
     BinaryOperation, CallingConvention, CarryOperation, Comparison, FlagValue, Instruction,
-    PatchKind, PatchSite, Predicate, Source,
+    PatchKind, PatchSite, PinnedField, Predicate, Source, StateField, StateStore, StoreValue,
 };
 
 pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 18] = [
@@ -97,6 +97,34 @@ macro_rules! sized {
     };
 }
 
+#[derive(Clone, Copy)]
+enum StoreSource {
+    Location(Location),
+    Constant(u64),
+}
+
+struct ColdCall {
+    address: usize,
+    arguments: Vec<Location>,
+    destination: Option<PhysicalRegister>,
+    return_bits: u32,
+    convention: CallingConvention,
+    flushed: Vec<PinnedField>,
+    reloaded: Vec<PinnedField>,
+    resume: usize,
+}
+
+enum ColdExit {
+    Return,
+    Call(ColdCall),
+}
+
+struct ColdPath {
+    branch: usize,
+    stores: Vec<(StateField, StoreSource)>,
+    exit: ColdExit,
+}
+
 struct Assembler<'a, 'e> {
     code: CodeAssembler,
     encoder: Encoder,
@@ -110,6 +138,8 @@ struct Assembler<'a, 'e> {
     linked: bool,
     edges: Vec<(usize, u64)>,
     patch_sites: Vec<PatchSite>,
+    cold: Vec<ColdPath>,
+    branches: Vec<(usize, usize)>,
 }
 
 pub fn assemble(
@@ -246,6 +276,8 @@ fn assemble_inner(
         linked,
         edges: Vec::new(),
         patch_sites: Vec::new(),
+        cold: Vec::new(),
+        branches: Vec::new(),
     };
 
     if !linked {
@@ -279,7 +311,7 @@ fn assemble_inner(
     jit_mir::emit(function, allocation, &mut assembler)
         .map_err(|error| AssemblyError(error.to_string()))?;
 
-    assembler.flush()?;
+    assembler.emit_cold_paths()?;
 
     let epilogue = assembler.length;
 
@@ -309,6 +341,10 @@ fn assemble_inner(
 
     for fixup in assembler.fixups {
         fix_relative(&mut bytes, fixup, epilogue)?;
+    }
+
+    for (displacement, target) in assembler.branches {
+        fix_relative(&mut bytes, displacement, target)?;
     }
 
     let linking = matches!(&assembler.environment, Some(environment) if environment.linking);
@@ -788,6 +824,242 @@ impl Assembler<'_, '_> {
         Ok(())
     }
 
+    fn cold_stores(
+        stores: &[StateStore],
+        locations: &[Location],
+    ) -> Result<Vec<(StateField, StoreSource)>, AssemblyError> {
+        let mut locations = locations.iter();
+        let mut resolved = Vec::with_capacity(stores.len());
+
+        for store in stores {
+            let source = match store.value {
+                StoreValue::Constant(value) => StoreSource::Constant(value),
+                StoreValue::Register(_) => match locations.next() {
+                    Some(&location) => StoreSource::Location(location),
+                    None => return Err(AssemblyError("missing state store location".into())),
+                },
+            };
+
+            resolved.push((store.field, source));
+        }
+
+        if locations.next().is_some() {
+            return Err(AssemblyError("unused state store location".into()));
+        }
+
+        Ok(resolved)
+    }
+
+    fn store_state(&mut self, field: StateField, source: StoreSource) -> Result<(), AssemblyError> {
+        let context = self.context();
+
+        match (field, source) {
+            (StateField::Context(slot), StoreSource::Constant(value)) => {
+                let target = context + slot.offset;
+
+                match slot.bits {
+                    8 => self.code.mov(byte_ptr(target), value as u8 as i32)?,
+                    16 => self.code.mov(word_ptr(target), value as u16 as i32)?,
+                    32 => self.code.mov(dword_ptr(target), value as u32)?,
+                    64 => match i32::try_from(value as i64) {
+                        Ok(value) => self.code.mov(qword_ptr(target), value)?,
+                        Err(_) => {
+                            self.code.mov(r11, value)?;
+                            self.code.mov(qword_ptr(target), r11)?;
+                        }
+                    },
+                    _ => return Err(AssemblyError("unsupported state store width".into())),
+                }
+            }
+            (StateField::Context(slot), StoreSource::Location(location)) => {
+                let target = context + slot.offset;
+                let source = match location {
+                    Location::Register(register) if register.class() == RegisterClass::Float => {
+                        let source = XMM[self.register(register)?];
+
+                        match slot.bits {
+                            32 => self.code.movss(dword_ptr(target), source)?,
+                            64 => self.code.movsd_2(qword_ptr(target), source)?,
+                            _ => {
+                                return Err(AssemblyError(
+                                    "unsupported floating point state store width".into(),
+                                ));
+                            }
+                        }
+
+                        return Ok(());
+                    }
+                    Location::Register(register) => self.register(register)?,
+                    Location::Spill(slot) => {
+                        let offset = self.spill_offset(slot)?;
+                        self.code.mov(r11, qword_ptr(rsp + offset))?;
+
+                        11
+                    }
+                };
+
+                match slot.bits {
+                    8 => self.code.mov(byte_ptr(target), GPR8[source])?,
+                    16 => self.code.mov(word_ptr(target), GPR16[source])?,
+                    32 => self.code.mov(dword_ptr(target), GPR32[source])?,
+                    64 => self.code.mov(qword_ptr(target), GPR64[source])?,
+                    _ => return Err(AssemblyError("unsupported state store width".into())),
+                }
+            }
+            (StateField::Pinned(field), source) => {
+                let pinned = usize::from(field.register.number());
+
+                match source {
+                    StoreSource::Constant(value) => self.constant(pinned, value)?,
+                    StoreSource::Location(Location::Register(register)) => {
+                        let source = self.register(register)?;
+
+                        sized!(field.slot.bits, "unsupported pinned field width", |gpr| {
+                            self.code.mov(gpr[pinned], gpr[source])?
+                        });
+                    }
+                    StoreSource::Location(Location::Spill(slot)) => {
+                        let offset = self.spill_offset(slot)?;
+
+                        match field.slot.bits {
+                            32 => self.code.mov(GPR32[pinned], dword_ptr(rsp + offset))?,
+                            64 => self.code.mov(GPR64[pinned], qword_ptr(rsp + offset))?,
+                            _ => {
+                                return Err(AssemblyError("unsupported pinned field width".into()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn cold_call(&mut self, call: ColdCall) -> Result<(), AssemblyError> {
+        self.check_convention(call.convention)?;
+
+        for field in &call.flushed {
+            link::store_field(&mut self.code, self.registers.context, field)?;
+        }
+
+        let clobbers = call.convention.clobbers();
+        let (integers, floats): (Vec<_>, Vec<_>) = self
+            .registers
+            .allocatable
+            .iter()
+            .copied()
+            .filter(|&register| clobbers.contains(register))
+            .partition(|register| register.class() == RegisterClass::Integer);
+
+        let shadow = match call.convention {
+            CallingConvention::Windows => 32,
+            CallingConvention::SystemV => 0,
+        };
+        let float_base = (shadow + integers.len() * 8).next_multiple_of(16);
+        let frame = (float_base + floats.len() * 16).next_multiple_of(16) as i32;
+        let integer_offset = |index: usize| (shadow + index * 8) as i32;
+        let float_offset = |index: usize| (float_base + index * 16) as i32;
+
+        self.code.sub(rsp, frame)?;
+
+        for (index, &register) in integers.iter().enumerate() {
+            let register = GPR64[self.register(register)?];
+            self.code
+                .mov(qword_ptr(rsp + integer_offset(index)), register)?;
+        }
+
+        for (index, &register) in floats.iter().enumerate() {
+            let register = XMM[self.register(register)?];
+            self.code
+                .movups(xmmword_ptr(rsp + float_offset(index)), register)?;
+        }
+
+        let context = self.context();
+        let first = call.convention.argument_register(0).unwrap();
+        self.code.mov(GPR64[usize::from(first.number())], context)?;
+
+        for (index, &location) in call.arguments.iter().enumerate() {
+            let Some(argument) = call.convention.argument_register(index + 1) else {
+                return Err(AssemblyError("too many host call arguments".into()));
+            };
+            let argument = GPR64[usize::from(argument.number())];
+
+            match location {
+                Location::Register(register) => {
+                    match integers.iter().position(|&saved| saved == register) {
+                        Some(saved) => {
+                            self.code
+                                .mov(argument, qword_ptr(rsp + integer_offset(saved)))?;
+                        }
+                        None => self.code.mov(argument, GPR64[self.register(register)?])?,
+                    }
+                }
+                Location::Spill(slot) => {
+                    let offset = self.spill_offset(slot)?;
+                    self.code.mov(argument, qword_ptr(rsp + frame + offset))?;
+                }
+            }
+        }
+
+        self.constant(11, call.address as u64)?;
+        self.code.call(r11)?;
+
+        if call.destination.is_some() {
+            match call.return_bits {
+                32 => self.code.mov(r11d, eax)?,
+                _ => self.code.mov(r11, rax)?,
+            }
+        }
+
+        for (index, &register) in integers.iter().enumerate() {
+            if Some(register) != call.destination {
+                let register = GPR64[self.register(register)?];
+                self.code
+                    .mov(register, qword_ptr(rsp + integer_offset(index)))?;
+            }
+        }
+
+        for (index, &register) in floats.iter().enumerate() {
+            let register = XMM[self.register(register)?];
+            self.code
+                .movups(register, xmmword_ptr(rsp + float_offset(index)))?;
+        }
+
+        self.code.add(rsp, frame)?;
+
+        if let Some(destination) = call.destination {
+            self.code.mov(GPR64[self.register(destination)?], r11)?;
+        }
+
+        for field in &call.reloaded {
+            link::load_field(&mut self.code, self.registers.context, field)?;
+        }
+
+        let displacement = self.branch(Code::Jmp_rel32_64)?;
+        self.branches.push((displacement, call.resume));
+
+        Ok(())
+    }
+
+    fn emit_cold_paths(&mut self) -> Result<(), AssemblyError> {
+        for path in std::mem::take(&mut self.cold) {
+            self.flush()?;
+            self.branches.push((path.branch, self.length));
+
+            for (field, source) in path.stores {
+                self.store_state(field, source)?;
+            }
+
+            match path.exit {
+                ColdExit::Return => self.jump_to_epilogue(Code::Jmp_rel32_64)?,
+                ColdExit::Call(call) => self.cold_call(call)?,
+            }
+        }
+
+        self.flush()
+    }
+
     fn call_memory(
         &mut self,
         size: u32,
@@ -820,6 +1092,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
         &mut self,
         instruction: &Instruction,
         registers: &[PhysicalRegister],
+        locations: &[Location],
     ) -> Result<(), AssemblyError> {
         self.remaining -= 1;
 
@@ -1493,8 +1766,6 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 });
             }
             Instruction::Call {
-                condition,
-                ref arguments,
                 address,
                 return_bits,
                 convention,
@@ -1507,33 +1778,73 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 }
 
                 self.constant(11, address as u64)?;
-
-                if condition.is_some() {
-                    let condition = GPR32[register(arguments.len())];
-                    let mut code = CodeAssembler::new(64)?;
-                    let mut done = code.create_label();
-                    code.test(condition, condition)?;
-
-                    if return_bits != 0 {
-                        code.mov(eax, 0)?;
-                    }
-
-                    code.jz(done)?;
-                    code.call(r11)?;
-                    code.set_label(&mut done)?;
-                    code.nop()?;
-                    self.append(&mut code)?;
-                } else {
-                    self.code.call(r11)?;
-                }
+                self.code.call(r11)?;
 
                 if return_bits == 32 {
                     self.code.mov(eax, eax)?;
                 }
             }
-            Instruction::ReturnIf { condition } => {
+            Instruction::CallIf {
+                condition,
+                ref arguments,
+                destination,
+                address,
+                return_bits,
+                convention,
+                ref stores,
+                ref flushed,
+                ref reloaded,
+                ..
+            } => {
+                if address == 0 || !matches!(return_bits, 0 | 32 | 64) {
+                    return Err(AssemblyError("invalid host call".into()));
+                }
+
+                let host = self.predicate(&condition, registers)?;
+                let branch = self.branch(jump_code(host))?;
+                let destination = destination.map(|_| registers[registers.len() - 1]);
+
+                if let Some(destination) = destination {
+                    let destination = GPR32[self.register(destination)?];
+                    self.code.xor(destination, destination)?;
+                }
+
+                self.flush()?;
+
+                let (arguments_locations, store_locations) = locations.split_at(arguments.len());
+
+                self.cold.push(ColdPath {
+                    branch,
+                    stores: Self::cold_stores(stores, store_locations)?,
+                    exit: ColdExit::Call(ColdCall {
+                        address,
+                        arguments: arguments_locations.to_vec(),
+                        destination,
+                        return_bits,
+                        convention,
+                        flushed: flushed.clone(),
+                        reloaded: reloaded.clone(),
+                        resume: self.length,
+                    }),
+                });
+            }
+            Instruction::ReturnIf {
+                condition,
+                ref stores,
+            } => {
                 let condition = self.predicate(&condition, registers)?;
-                self.jump_to_epilogue(jump_code(condition))?;
+
+                if stores.is_empty() {
+                    self.jump_to_epilogue(jump_code(condition))?;
+                } else {
+                    let branch = self.branch(jump_code(condition))?;
+
+                    self.cold.push(ColdPath {
+                        branch,
+                        stores: Self::cold_stores(stores, locations)?,
+                        exit: ColdExit::Return,
+                    });
+                }
             }
             Instruction::JumpIf { condition, target } => {
                 let condition = self.predicate(&condition, registers)?;
@@ -1574,7 +1885,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 self.push_return(register(0), address)?;
             }
             Instruction::Return => {
-                if self.remaining != 0 {
+                if self.remaining != 0 || !self.cold.is_empty() {
                     self.jump_to_epilogue(Code::Jmp_rel32_64)?;
                 }
             }
