@@ -1,0 +1,17 @@
+[package]
+name = "arm64"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+disasm = ["dep:yaxpeax-arm", "dep:yaxpeax-arch"]
+verify-ir = ["jit-gir/verify-ir"]
+
+[dependencies]
+jit-gir = { path = "../../jit-gir" }
+jit-mir = { path = "../../jit-mir" }
+jit-rt = { path = "../../jit-rt" }
+dynasm = "5.1.0"
+dynasmrt = "5.1.0"
+yaxpeax-arm = { version = "0.5.0", optional = true }
+yaxpeax-arch = { version = "0.3.3", optional = true }

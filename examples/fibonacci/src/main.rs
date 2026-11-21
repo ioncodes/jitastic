@@ -1,11 +1,16 @@
+#[cfg(target_arch = "aarch64")]
+use arm64 as backend;
+#[cfg(target_arch = "x86_64")]
+use x64 as backend;
+
 use std::mem::offset_of;
 use std::time::Instant;
 
+use backend::{Compiler, Config};
 use jit_gir::{
     Effects, FunctionBuilder, Guest, GuestLayoutBuilder, HostFunctions, Optimizations, Type,
 };
 use jit_rt::DataMemory;
-use x64::{Compiler, Config};
 
 #[repr(C)]
 struct State {
@@ -95,9 +100,9 @@ fn main() {
         println!("{}", builder.function().display(&guest.host_functions));
         println!("{}", compiler.machine());
         println!(
-            "x64 func {} {{\n{}}}",
+            "jit func {} {{\n{}}}",
             compiler.machine().name,
-            x64::disassemble(block.code())
+            backend::disassemble(block.code())
         );
     }
 }

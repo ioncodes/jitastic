@@ -31,6 +31,7 @@ pub struct FunctionBuilder {
     masks: Vec<(Value, Value)>,
     cached: Option<CachedAccess>,
     assumed: SlotSet,
+    transient: SlotSet,
     expressions: HashMap<(Opcode, Type, [Value; 3], u32), Value>,
     bit_predicates: HashMap<(Value, u32), Option<Value>>,
     flag_predicates: HashMap<Value, (Value, FlagCondition)>,
@@ -58,6 +59,7 @@ impl FunctionBuilder {
             masks: Vec::new(),
             cached: None,
             assumed: SlotSet::empty(),
+            transient: SlotSet::empty(),
             expressions: HashMap::new(),
             bit_predicates: HashMap::new(),
             flag_predicates: HashMap::new(),
@@ -73,6 +75,7 @@ impl FunctionBuilder {
         self.masks.clear();
         self.cached = None;
         self.assumed.clear();
+        self.transient.clear();
         self.consts.clear();
         self.expressions.clear();
         self.bit_predicates.clear();
@@ -115,6 +118,10 @@ impl FunctionBuilder {
         self.function
             .instruction_comments
             .insert(instruction, comment.into());
+    }
+
+    pub fn set_transient(&mut self, slots: SlotSet) {
+        self.transient = slots;
     }
 
     pub fn assume(&mut self, slot: Slot, value: u64) {
@@ -242,12 +249,16 @@ impl FunctionBuilder {
         self.flush_memory();
 
         let kept = if jumping {
-            self.assumed
+            self.kept_on_jump()
         } else {
             SlotSet::empty()
         };
 
         self.write_slots(self.dirty.difference(kept));
+    }
+
+    fn kept_on_jump(&self) -> SlotSet {
+        self.assumed.union(self.transient)
     }
 
     fn write_slots(&mut self, written: SlotSet) {
@@ -524,6 +535,34 @@ impl FunctionBuilder {
                 Some(self.binary(Opcode::Iadd, left.args[0], sum))
             }
             Opcode::Band if self.optimizations.fold_mask => {
+                let mask = ty.mask();
+                let bits = ty.bits();
+
+                if left.opcode == Opcode::Rotr
+                    && let Some(amount) = self.const_value(left.args[1])
+                {
+                    let amount = (amount % u64::from(bits)) as u32;
+                    let unwrapped = mask >> amount;
+                    let wrapped_only = right & unwrapped == 0;
+
+                    if amount != 0 && (wrapped_only || right & !unwrapped & mask == 0) {
+                        let (opcode, amount) = if wrapped_only {
+                            (Opcode::Shl, bits - amount)
+                        } else {
+                            (Opcode::Lshr, amount)
+                        };
+
+                        let amount = self.iconst(ty, u64::from(amount));
+                        let shifted = self.binary(opcode, left.args[0], amount);
+
+                        return Some(self.binary(Opcode::Band, shifted, b));
+                    }
+                }
+
+                if (right | self.known_zero(a, ty)) & mask == mask {
+                    return Some(a);
+                }
+
                 if left.opcode == Opcode::Band
                     && let Some(inner) = self.const_value(left.args[1])
                 {
@@ -559,6 +598,26 @@ impl FunctionBuilder {
                 Some(self.binary(Opcode::Band, value, b))
             }
             _ => None,
+        }
+    }
+
+    fn known_zero(&self, value: Value, ty: Type) -> u64 {
+        let instruction = self.function.instruction(value);
+        let bits = ty.bits();
+        let mask = ty.mask();
+        let amount = |builder: &Self| {
+            builder
+                .const_value(instruction.args[1])
+                .map(|amount| (amount % u64::from(bits)) as u32)
+        };
+
+        match instruction.opcode {
+            Opcode::Shl => amount(self).map_or(0, |amount| (1u64 << amount) - 1),
+            Opcode::Lshr => amount(self).map_or(0, |amount| mask & !(mask >> amount)),
+            Opcode::Band => self
+                .const_value(instruction.args[1])
+                .map_or(0, |constant| !constant & mask),
+            _ => 0,
         }
     }
 
@@ -1064,7 +1123,12 @@ impl FunctionBuilder {
             return;
         }
 
-        self.write_back(true);
+        if self.optimizations.conditional_jump_stores {
+            self.flush_memory();
+            self.write_slots_if(condition, self.dirty.difference(self.kept_on_jump()));
+        } else {
+            self.write_back(true);
+        }
 
         let index = self.function.push_target(target.key());
         self.emit(

@@ -6,7 +6,8 @@ use jit_mir::{PhysicalRegister, RegisterClass};
 use jit_rt::MemoryAccessCallbacks;
 
 use crate::emit::{GPR64, XMM};
-use crate::{AssemblyError, CallingConvention, PatchKind, PatchSite};
+use crate::link;
+use crate::{AssemblyError, CallingConvention, PatchKind, PatchSite, PinnedField};
 
 const SAVED_REGISTERS: [AsmRegister64; 10] = [rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, r15];
 const FLAGS_OFFSET: i32 = SAVED_REGISTERS.len() as i32 * 8;
@@ -33,12 +34,18 @@ impl Trampoline {
         &self,
         endian: Endian,
         callbacks: &MemoryAccessCallbacks,
+        guest_context: u8,
+        fields: &[PinnedField],
     ) -> Result<Vec<u8>, AssemblyError> {
         let (context, address, size, value, shadow) = match CallingConvention::native() {
             CallingConvention::Windows => (rcx, rdx, r8d, r9, 32),
             CallingConvention::SystemV => (rdi, rsi, edx, rcx, 0),
         };
         let mut code = CodeAssembler::new(64)?;
+
+        for field in fields {
+            link::store_field(&mut code, guest_context, field)?;
+        }
 
         emit_trampoline_prologue(&mut code)?;
 
@@ -89,7 +96,7 @@ impl Trampoline {
             PatchKind::Store { .. } => {}
         }
 
-        emit_trampoline_epilogue(&mut code)?;
+        emit_trampoline_epilogue(&mut code, guest_context, fields)?;
 
         Ok(code.assemble(0)?)
     }
@@ -114,7 +121,11 @@ fn emit_trampoline_prologue(code: &mut CodeAssembler) -> Result<(), AssemblyErro
     Ok(())
 }
 
-fn emit_trampoline_epilogue(code: &mut CodeAssembler) -> Result<(), AssemblyError> {
+fn emit_trampoline_epilogue(
+    code: &mut CodeAssembler,
+    guest_context: u8,
+    fields: &[PinnedField],
+) -> Result<(), AssemblyError> {
     for (index, register) in XMM.into_iter().enumerate() {
         let offset = -((index + 1) as i32 * 16);
         code.movdqu(register, xmmword_ptr(r15 + offset))?;
@@ -126,6 +137,11 @@ fn emit_trampoline_epilogue(code: &mut CodeAssembler) -> Result<(), AssemblyErro
     }
 
     code.popfq()?;
+
+    for field in fields {
+        link::load_field(code, guest_context, field)?;
+    }
+
     code.ret()?;
 
     Ok(())

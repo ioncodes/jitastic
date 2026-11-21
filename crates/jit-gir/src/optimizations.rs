@@ -9,6 +9,7 @@ pub struct Optimizations {
     pub dead_code: bool,
     pub fuse_branch: bool,
     pub forward_stores: bool,
+    pub conditional_jump_stores: bool,
 }
 
 impl Optimizations {
@@ -22,6 +23,7 @@ impl Optimizations {
         dead_code: false,
         fuse_branch: false,
         forward_stores: false,
+        conditional_jump_stores: false,
     };
 
     pub const INLINE: Self = Self {
@@ -34,6 +36,7 @@ impl Optimizations {
         dead_code: true,
         fuse_branch: true,
         forward_stores: true,
+        conditional_jump_stores: false,
     };
 }
 

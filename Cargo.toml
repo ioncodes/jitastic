@@ -6,6 +6,7 @@ members = [
     "crates/jit-rt",
     
     "crates/backends/x64",
+    "crates/backends/arm64",
     
     "examples/hello_world",
     "examples/brainfuck",

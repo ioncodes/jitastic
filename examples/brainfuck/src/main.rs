@@ -1,13 +1,18 @@
+#[cfg(target_arch = "aarch64")]
+use arm64 as backend;
+#[cfg(target_arch = "x86_64")]
+use x64 as backend;
+
 mod frontend;
 mod os;
 
 use std::ptr;
 use std::time::Instant;
 
+use backend::{Config, Jit};
 use frontend::{BrainfuckFrontend, Context, TAPE_SIZE};
 use jit_gir::{MemoryRegion, SlotSet};
 use jit_rt::{DataMemory, Direct, Fastmem, MemoryAccess, MemoryAccessCallbacks};
-use x64::{Config, Jit};
 
 const HALF_TAPE_SIZE: usize = TAPE_SIZE as usize / 2;
 
@@ -135,8 +140,8 @@ fn main() {
             eprintln!("{}", listing.gir);
             eprintln!("{}", listing.mir);
             eprintln!(
-                "x64 func brainfuck_{location} {{\n{}}}\n",
-                x64::disassemble_at(&listing.code, jit.code(location).unwrap().as_ptr() as u64)
+                "jit func brainfuck_{location} {{\n{}}}\n",
+                backend::disassemble_at(&listing.code, jit.code(location).unwrap().as_ptr() as u64)
             );
         }
     }

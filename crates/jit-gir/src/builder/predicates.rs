@@ -199,6 +199,12 @@ impl FunctionBuilder {
         result
     }
 
+    pub fn define_bit_predicate(&mut self, value: Value, bit: u32, predicate: Value) {
+        if self.optimizations.packed_bits {
+            self.bit_predicates.insert((value, bit), Some(predicate));
+        }
+    }
+
     fn bit_predicate(&mut self, value: Value, bit: u32) -> Option<Value> {
         if let Some(&known) = self.bit_predicates.get(&(value, bit)) {
             return known;

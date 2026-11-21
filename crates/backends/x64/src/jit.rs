@@ -166,6 +166,7 @@ struct LinkedBlock {
     length: usize,
     required_memory: usize,
     patches: Patches,
+    successors: Vec<u64>,
 }
 
 impl LinkedBlock {
@@ -469,7 +470,12 @@ impl<S> Compiler<S> {
                 let address = match self.trampolines.entry((trampoline, identity)) {
                     Entry::Occupied(entry) => *entry.get(),
                     Entry::Vacant(entry) => {
-                        let code = trampoline.generate(memory.endian, callbacks)?;
+                        let code = trampoline.generate(
+                            memory.endian,
+                            callbacks,
+                            self.registers.context,
+                            &self.registers.fields,
+                        )?;
                         *entry.insert(self.arena.allocate(&code)?)
                     }
                 };
@@ -506,8 +512,13 @@ impl<S> Compiler<S> {
         let length = code.bytes.len();
         let (entry, trampolines) = self.allocate_block(code.bytes, &code.patch_sites, memory)?;
         let links = &mut *environment.links;
+        let mut successors = Vec::with_capacity(code.edges.len());
 
         for edge in code.edges {
+            if !successors.contains(&edge.target) {
+                successors.push(edge.target);
+            }
+
             let patch = Patch {
                 displacement: unsafe { entry.add(edge.displacement) },
                 unresolved: unsafe { entry.add(edge.unresolved) },
@@ -537,6 +548,7 @@ impl<S> Compiler<S> {
             length,
             required_memory: self.memory_requirement().length(),
             patches: Patches::new(code.patch_sites, trampolines),
+            successors,
         })
     }
 }
@@ -848,6 +860,14 @@ impl<'a, F: Frontend> Jit<'a, F> {
         let block = self.lookup.get(&at.key())?;
 
         Some(unsafe { std::slice::from_raw_parts(block.entry, block.length) })
+    }
+
+    pub fn successors(&self, at: F::Location) -> impl Iterator<Item = F::Location> + '_ {
+        self.lookup
+            .get(&at.key())
+            .into_iter()
+            .flat_map(|block| block.successors.iter())
+            .map(|&key| F::Location::from_key(key))
     }
 
     pub fn locations(&self) -> impl Iterator<Item = F::Location> + '_ {

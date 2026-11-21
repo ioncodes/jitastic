@@ -1,7 +1,7 @@
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use x64::{FaultError, FaultResult, Jit};
+use crate::backend::{FaultError, FaultResult, Jit};
 
 use crate::frontend::BrainfuckFrontend;
 
@@ -9,6 +9,7 @@ use crate::frontend::BrainfuckFrontend;
 mod windows {
     use std::ptr;
 
+    use crate::backend::FaultResult;
     use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -18,7 +19,6 @@ mod windows {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
         VirtualFree,
     };
-    use x64::FaultResult;
 
     pub fn map(size: usize, accessible: usize) -> *mut u8 {
         let base = unsafe { VirtualAlloc(ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS) };
@@ -73,7 +73,7 @@ mod windows {
 mod linux {
     use std::ptr;
 
-    use x64::FaultResult;
+    use crate::backend::FaultResult;
 
     pub fn map(size: usize, accessible: usize) -> *mut u8 {
         let base = unsafe {
@@ -133,11 +133,105 @@ mod linux {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use crate::backend::FaultResult;
+
+    pub fn map(size: usize, accessible: usize) -> *mut u8 {
+        let base = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+
+        assert!(base != libc::MAP_FAILED, "cannot map the tape");
+
+        unsafe { libc::mprotect(base, accessible, libc::PROT_READ | libc::PROT_WRITE) };
+
+        base.cast()
+    }
+
+    pub unsafe fn unmap(base: *mut u8, size: usize) {
+        unsafe { libc::munmap(base.cast(), size) };
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[repr(C)]
+    struct Machine {
+        fault_address: u64,
+        syndrome: u32,
+        exception: u32,
+        gpr: [u64; 32],
+        pc: u64,
+        cpsr: u32,
+        flags: u32,
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[repr(C)]
+    struct Context {
+        onstack: i32,
+        mask: libc::sigset_t,
+        stack: libc::stack_t,
+        link: *mut c_void,
+        size: usize,
+        machine: *mut Machine,
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe extern "C" fn handle_fault(
+        _signal: libc::c_int,
+        info: *mut libc::siginfo_t,
+        context: *mut c_void,
+    ) {
+        let machine = unsafe { &mut *(*context.cast::<Context>()).machine };
+        let instruction_address = machine.pc as *const u8;
+        let fault_address = unsafe { (*info).si_addr() }.cast::<u8>().cast_const();
+
+        match super::handle_fault(instruction_address, fault_address)
+            .unwrap_or_else(|_| std::process::abort())
+        {
+            FaultResult::Handled => {}
+            FaultResult::Redirect {
+                target,
+                return_address,
+            } => {
+                machine.gpr[30] = return_address as u64;
+                machine.pc = target as u64;
+            }
+            FaultResult::NotOurs => std::process::abort(),
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn install() {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_flags = libc::SA_SIGINFO;
+        action.sa_sigaction = handle_fault as *const () as usize;
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+
+        for signal in [libc::SIGSEGV, libc::SIGBUS] {
+            unsafe { libc::sigaction(signal, &action, ptr::null_mut()) };
+        }
+    }
+}
+
 #[cfg(windows)]
 pub use windows::{map, unmap};
 
 #[cfg(target_os = "linux")]
 pub use linux::{map, unmap};
+
+#[cfg(target_os = "macos")]
+pub use macos::{map, unmap};
 
 static ACTIVE: AtomicPtr<Jit<'static, BrainfuckFrontend>> = AtomicPtr::new(ptr::null_mut());
 
@@ -159,4 +253,7 @@ pub fn install_fault_handler(jit: &Jit<'_, BrainfuckFrontend>) {
 
     #[cfg(target_os = "linux")]
     linux::install();
+
+    #[cfg(target_os = "macos")]
+    macos::install();
 }
