@@ -1,3 +1,4 @@
+use jit_backend::passes::FlagInstruction;
 use jit_gir::Condition;
 use jit_mir::{MachineFunction, MachineInstruction, VirtualRegister};
 

@@ -1,0 +1,12 @@
+[package]
+name = "jit-backend"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+verify-ir = ["jit-gir/verify-ir"]
+
+[dependencies]
+jit-gir = { path = "../jit-gir" }
+jit-mir = { path = "../jit-mir" }
+jit-rt = { path = "../jit-rt" }

@@ -1,4 +1,5 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct Optimizations {
     pub fold_flags: bool,
     pub packed_bits: bool,
@@ -9,9 +10,13 @@ pub struct Optimizations {
     pub dead_code: bool,
     pub fuse_branch: bool,
     pub forward_stores: bool,
+    /// Ignored. Conditional jumps always write dirty slots on the taken path
+    /// only.
+    #[deprecated(note = "conditional jump stores are always enabled, this field is ignored")]
     pub conditional_jump_stores: bool,
 }
 
+#[allow(deprecated)]
 impl Optimizations {
     pub const NONE: Self = Self {
         fold_flags: false,

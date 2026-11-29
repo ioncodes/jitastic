@@ -1,18 +1,13 @@
-#[cfg(target_arch = "aarch64")]
-use arm64 as backend;
-#[cfg(target_arch = "x86_64")]
-use x64 as backend;
-
 mod frontend;
 mod os;
 
 use std::ptr;
 use std::time::Instant;
 
-use backend::{Config, Jit};
 use frontend::{BrainfuckFrontend, Context, TAPE_SIZE};
-use jit_gir::{MemoryRegion, SlotSet};
-use jit_rt::{DataMemory, Direct, Fastmem, MemoryAccess, MemoryAccessCallbacks};
+use jitastic::jit_gir::{MemoryRegion, SlotSet};
+use jitastic::jit_rt::{DataMemory, Direct, Fastmem, MemoryAccess, MemoryAccessCallbacks};
+use jitastic::{Config, Jit};
 
 const HALF_TAPE_SIZE: usize = TAPE_SIZE as usize / 2;
 
@@ -125,7 +120,7 @@ fn main() {
 
     #[cfg(feature = "dump")]
     {
-        let guest = jit_gir::Frontend::guest(jit.frontend());
+        let guest = jitastic::jit_gir::Frontend::guest(jit.frontend());
         let mut locations: Vec<u64> = jit.locations().collect();
         locations.sort_unstable();
 
@@ -141,7 +136,10 @@ fn main() {
             eprintln!("{}", listing.mir);
             eprintln!(
                 "jit func brainfuck_{location} {{\n{}}}\n",
-                backend::disassemble_at(&listing.code, jit.code(location).unwrap().as_ptr() as u64)
+                jitastic::disassemble_at(
+                    &listing.code,
+                    jit.code(location).unwrap().as_ptr() as u64
+                )
             );
         }
     }

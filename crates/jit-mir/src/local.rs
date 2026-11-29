@@ -48,6 +48,7 @@ struct InstructionAllocation {
     registers: Range<usize>,
     locations: Range<usize>,
     edits: Range<usize>,
+    live: RegisterSet,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +83,15 @@ impl Allocation {
 
     pub fn edits(&self, instruction: usize) -> &[Edit] {
         &self.edits[self.instructions[instruction].edits.clone()]
+    }
+
+    /// Returns the registers that hold values live after the instruction.
+    ///
+    /// Only instructions that ask for it through
+    /// [`MachineInstruction::needs_live_registers`] record this set, all
+    /// others report an empty set.
+    pub fn live_registers(&self, instruction: usize) -> RegisterSet {
+        self.instructions[instruction].live
     }
 
     pub fn spill_slots(&self) -> &[RegisterClass] {
@@ -646,10 +656,25 @@ impl LocalAllocator {
                 }
             }
 
+            let mut live = RegisterSet::empty();
+
+            if instruction.needs_live_registers() {
+                for physical in &self.physicals {
+                    if let Some(register) = physical.owner
+                        && self.liveness[register.index()]
+                            .last_use
+                            .is_some_and(|last| last > index)
+                    {
+                        live.insert(physical.register);
+                    }
+                }
+            }
+
             allocation.instructions.push(InstructionAllocation {
                 registers: register_start..allocation.registers.len(),
                 locations: location_start..allocation.locations.len(),
                 edits: edit_start..allocation.edits.len(),
+                live,
             });
 
             for offset in 0..range.len() {

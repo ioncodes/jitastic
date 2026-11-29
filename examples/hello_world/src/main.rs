@@ -1,16 +1,11 @@
-#[cfg(target_arch = "aarch64")]
-use arm64 as backend;
-#[cfg(target_arch = "x86_64")]
-use x64 as backend;
-
 use std::mem::offset_of;
 use std::time::Instant;
 
-use backend::{Compiler, Config};
-use jit_gir::{
+use jitastic::jit_gir::{
     Effects, FunctionBuilder, Guest, GuestLayoutBuilder, HostFunctions, Optimizations, Type,
 };
-use jit_rt::DataMemory;
+use jitastic::jit_rt::DataMemory;
+use jitastic::{Compiler, Config};
 
 #[repr(C)]
 #[derive(Default)]
@@ -56,7 +51,7 @@ fn main() {
     builder.exit();
 
     #[cfg(feature = "verify-ir")]
-    jit_gir::verify(builder.function(), &guest).expect("invalid GIR");
+    jitastic::jit_gir::verify(builder.function(), &guest).expect("invalid GIR");
 
     let gir = start.elapsed();
 
@@ -88,7 +83,7 @@ fn main() {
         println!(
             "jit func {} {{\n{}}}",
             compiler.machine().name,
-            backend::disassemble(block.code())
+            jitastic::disassemble(block.code())
         );
     }
 }

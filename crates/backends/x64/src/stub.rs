@@ -2,11 +2,11 @@ use std::ops::Range;
 
 use iced_x86::BlockEncoderOptions;
 use iced_x86::code_asm::*;
+use jit_backend::{AssemblyError, Operation, PatchKind, PatchSite};
 use jit_mir::PhysicalRegister;
 use jit_rt::PageTable;
 
-use crate::emit::{GPR8, GPR16, GPR32, GPR64};
-use crate::{AssemblyError, PatchKind, PatchSite};
+use crate::emit::{Error, GPR8, GPR16, GPR32, GPR64};
 
 pub(crate) const PATCH_BYTES: usize = 5;
 
@@ -21,7 +21,7 @@ pub(crate) fn direct_access(
     size: u32,
     address_register: PhysicalRegister,
     kind: PatchKind,
-) -> Result<(), AssemblyError> {
+) -> Result<(), Error> {
     let address = GPR64[usize::from(address_register.number())];
 
     match kind {
@@ -33,7 +33,7 @@ pub(crate) fn direct_access(
                 2 => code.movzx(GPR32[destination], word_ptr(memory + address))?,
                 4 => code.mov(GPR32[destination], dword_ptr(memory + address))?,
                 8 => code.mov(GPR64[destination], qword_ptr(memory + address))?,
-                _ => return Err(AssemblyError("invalid memory access size".into())),
+                _ => return Err(Error(AssemblyError::InvalidSize(Operation::MemoryAccess))),
             }
         }
         PatchKind::Store { source } => {
@@ -44,7 +44,7 @@ pub(crate) fn direct_access(
                 2 => code.mov(word_ptr(memory + address), GPR16[source])?,
                 4 => code.mov(dword_ptr(memory + address), GPR32[source])?,
                 8 => code.mov(qword_ptr(memory + address), GPR64[source])?,
-                _ => return Err(AssemblyError("invalid memory access size".into())),
+                _ => return Err(Error(AssemblyError::InvalidSize(Operation::MemoryAccess))),
             }
         }
         PatchKind::Compare => match size {
@@ -52,7 +52,11 @@ pub(crate) fn direct_access(
             2 => code.cmp(word_ptr(memory + address), 0)?,
             4 => code.cmp(dword_ptr(memory + address), 0)?,
             8 => code.cmp(qword_ptr(memory + address), 0)?,
-            _ => return Err(AssemblyError("invalid memory comparison size".into())),
+            _ => {
+                return Err(Error(AssemblyError::InvalidSize(
+                    Operation::MemoryComparison,
+                )));
+            }
         },
     }
 
@@ -67,7 +71,7 @@ pub(crate) fn generate_stub(
     page_table: PageTable,
     scratch: u8,
     memory: u8,
-) -> Result<StubCode, AssemblyError> {
+) -> Result<StubCode, Error> {
     let memory = GPR64[usize::from(memory)];
     let scratch = GPR64[usize::from(scratch)];
     let address_register = GPR64[usize::from(site.address_register.number())];

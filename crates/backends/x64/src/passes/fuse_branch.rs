@@ -1,21 +1,16 @@
 use std::collections::BTreeMap;
 
+use jit_backend::passes::FlagInstruction;
 use jit_gir::{Condition, FlagCondition};
-use jit_mir::{MachineFunction, MachineInstruction};
+use jit_mir::MachineFunction;
 
 use crate::{Comparison, Instruction, Predicate, Source};
 
-pub(super) fn run(function: &mut MachineFunction<Instruction>) {
-    let mut uses = vec![0u32; function.registers.len()];
-
-    for instruction in &function.instructions {
-        instruction.operands(|operand| {
-            if operand.is_use() {
-                uses[operand.register().index()] += 1;
-            }
-        });
-    }
-
+/// Folds flag tests and loads into the branches and selects that consume
+/// them.
+///
+/// `uses` holds the use counts that flag forwarding left behind.
+pub(super) fn run(function: &mut MachineFunction<Instruction>, uses: &mut [u32]) {
     let mut removed = Vec::new();
 
     for index in 0..function.instructions.len() {
@@ -53,6 +48,7 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
         let Instruction::JumpIf {
             condition: Predicate::Compare(condition),
             target,
+            ..
         } = function.instructions[index]
         else {
             continue;
@@ -92,11 +88,18 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
             continue;
         };
 
+        let Instruction::JumpIf { stores, .. } = &mut function.instructions[index] else {
+            unreachable!();
+        };
+
+        let stores = std::mem::take(stores);
+
         function.instructions[index] = Instruction::JumpIfMemory {
             address,
             size,
             condition: condition.condition,
             target,
+            stores,
         };
 
         removed.push(earlier);

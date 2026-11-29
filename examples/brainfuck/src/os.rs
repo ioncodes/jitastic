@@ -1,7 +1,7 @@
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::backend::{FaultError, FaultResult, Jit};
+use jitastic::{FaultError, FaultResult, Jit};
 
 use crate::frontend::BrainfuckFrontend;
 
@@ -9,7 +9,7 @@ use crate::frontend::BrainfuckFrontend;
 mod windows {
     use std::ptr;
 
-    use crate::backend::FaultResult;
+    use jitastic::FaultResult;
     use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -69,76 +69,18 @@ mod windows {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(unix)]
+mod unix {
     use std::ptr;
 
-    use crate::backend::FaultResult;
+    use jitastic::FaultResult;
 
-    pub fn map(size: usize, accessible: usize) -> *mut u8 {
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                size,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert!(base != libc::MAP_FAILED, "cannot map the tape");
+    // macOS may report an access to a protected page as SIGBUS instead of SIGSEGV.
+    #[cfg(target_os = "linux")]
+    const SIGNALS: &[libc::c_int] = &[libc::SIGSEGV];
 
-        unsafe { libc::mprotect(base, accessible, libc::PROT_READ | libc::PROT_WRITE) };
-
-        base.cast()
-    }
-
-    pub unsafe fn unmap(base: *mut u8, size: usize) {
-        unsafe { libc::munmap(base.cast(), size) };
-    }
-
-    unsafe extern "C" fn handle_sigsegv(
-        _signal: libc::c_int,
-        info: *mut libc::siginfo_t,
-        context: *mut libc::c_void,
-    ) {
-        let context = unsafe { &mut *context.cast::<libc::ucontext_t>() };
-        let instruction_address = context.uc_mcontext.gregs[libc::REG_RIP as usize] as *const u8;
-        let fault_address = unsafe { (*info).si_addr() }.cast::<u8>().cast_const();
-
-        match super::handle_fault(instruction_address, fault_address)
-            .unwrap_or_else(|_| std::process::abort())
-        {
-            FaultResult::Handled => {}
-            FaultResult::Redirect {
-                target,
-                return_address,
-            } => {
-                let stack = &mut context.uc_mcontext.gregs[libc::REG_RSP as usize];
-                *stack -= 8;
-                unsafe { (*stack as *mut u64).write(return_address as u64) };
-                context.uc_mcontext.gregs[libc::REG_RIP as usize] = target as i64;
-            }
-            FaultResult::NotOurs => std::process::abort(),
-        }
-    }
-
-    pub fn install() {
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_flags = libc::SA_SIGINFO;
-        action.sa_sigaction = handle_sigsegv as *const () as usize;
-        unsafe { libc::sigemptyset(&mut action.sa_mask) };
-
-        unsafe { libc::sigaction(libc::SIGSEGV, &action, ptr::null_mut()) };
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod macos {
-    use std::ffi::c_void;
-    use std::ptr;
-
-    use crate::backend::FaultResult;
+    #[cfg(target_os = "macos")]
+    const SIGNALS: &[libc::c_int] = &[libc::SIGSEGV, libc::SIGBUS];
 
     pub fn map(size: usize, accessible: usize) -> *mut u8 {
         let base = unsafe {
@@ -151,7 +93,6 @@ mod macos {
                 0,
             )
         };
-
         assert!(base != libc::MAP_FAILED, "cannot map the tape");
 
         unsafe { libc::mprotect(base, accessible, libc::PROT_READ | libc::PROT_WRITE) };
@@ -163,37 +104,83 @@ mod macos {
         unsafe { libc::munmap(base.cast(), size) };
     }
 
-    #[cfg(target_arch = "aarch64")]
-    #[repr(C)]
-    struct Machine {
-        fault_address: u64,
-        syndrome: u32,
-        exception: u32,
-        gpr: [u64; 32],
-        pc: u64,
-        cpsr: u32,
-        flags: u32,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn instruction_address(context: &libc::ucontext_t) -> *const u8 {
+        context.uc_mcontext.gregs[libc::REG_RIP as usize] as *const u8
     }
 
-    #[cfg(target_arch = "aarch64")]
-    #[repr(C)]
-    struct Context {
-        onstack: i32,
-        mask: libc::sigset_t,
-        stack: libc::stack_t,
-        link: *mut c_void,
-        size: usize,
-        machine: *mut Machine,
+    /// Pushes the return address onto the guest stack and resumes at the target.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    unsafe fn redirect(
+        context: &mut libc::ucontext_t,
+        target: *const u8,
+        return_address: *const u8,
+    ) {
+        let registers = &mut context.uc_mcontext.gregs;
+        registers[libc::REG_RSP as usize] -= 8;
+        let stack = registers[libc::REG_RSP as usize] as *mut u64;
+        unsafe { stack.write(return_address as u64) };
+        registers[libc::REG_RIP as usize] = target as i64;
     }
 
-    #[cfg(target_arch = "aarch64")]
-    unsafe extern "C" fn handle_fault(
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn instruction_address(context: &libc::ucontext_t) -> *const u8 {
+        context.uc_mcontext.pc as *const u8
+    }
+
+    /// Loads the return address into the link register and resumes at the target.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    unsafe fn redirect(
+        context: &mut libc::ucontext_t,
+        target: *const u8,
+        return_address: *const u8,
+    ) {
+        context.uc_mcontext.regs[30] = return_address as u64;
+        context.uc_mcontext.pc = target as u64;
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    fn instruction_address(context: &libc::ucontext_t) -> *const u8 {
+        unsafe { (*context.uc_mcontext).__ss.__rip as *const u8 }
+    }
+
+    /// Pushes the return address onto the guest stack and resumes at the target.
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    unsafe fn redirect(
+        context: &mut libc::ucontext_t,
+        target: *const u8,
+        return_address: *const u8,
+    ) {
+        let state = unsafe { &mut (*context.uc_mcontext).__ss };
+        state.__rsp -= 8;
+        unsafe { (state.__rsp as *mut u64).write(return_address as u64) };
+        state.__rip = target as u64;
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn instruction_address(context: &libc::ucontext_t) -> *const u8 {
+        unsafe { (*context.uc_mcontext).__ss.__pc as *const u8 }
+    }
+
+    /// Loads the return address into the link register and resumes at the target.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    unsafe fn redirect(
+        context: &mut libc::ucontext_t,
+        target: *const u8,
+        return_address: *const u8,
+    ) {
+        let state = unsafe { &mut (*context.uc_mcontext).__ss };
+        state.__lr = return_address as u64;
+        state.__pc = target as u64;
+    }
+
+    unsafe extern "C" fn handle_signal(
         _signal: libc::c_int,
         info: *mut libc::siginfo_t,
-        context: *mut c_void,
+        context: *mut libc::c_void,
     ) {
-        let machine = unsafe { &mut *(*context.cast::<Context>()).machine };
-        let instruction_address = machine.pc as *const u8;
+        let context = unsafe { &mut *context.cast::<libc::ucontext_t>() };
+        let instruction_address = instruction_address(context);
         let fault_address = unsafe { (*info).si_addr() }.cast::<u8>().cast_const();
 
         match super::handle_fault(instruction_address, fault_address)
@@ -203,22 +190,18 @@ mod macos {
             FaultResult::Redirect {
                 target,
                 return_address,
-            } => {
-                machine.gpr[30] = return_address as u64;
-                machine.pc = target as u64;
-            }
+            } => unsafe { redirect(context, target, return_address) },
             FaultResult::NotOurs => std::process::abort(),
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
     pub fn install() {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_flags = libc::SA_SIGINFO;
-        action.sa_sigaction = handle_fault as *const () as usize;
+        action.sa_sigaction = handle_signal as *const () as usize;
         unsafe { libc::sigemptyset(&mut action.sa_mask) };
 
-        for signal in [libc::SIGSEGV, libc::SIGBUS] {
+        for &signal in SIGNALS {
             unsafe { libc::sigaction(signal, &action, ptr::null_mut()) };
         }
     }
@@ -227,11 +210,8 @@ mod macos {
 #[cfg(windows)]
 pub use windows::{map, unmap};
 
-#[cfg(target_os = "linux")]
-pub use linux::{map, unmap};
-
-#[cfg(target_os = "macos")]
-pub use macos::{map, unmap};
+#[cfg(unix)]
+pub use unix::{map, unmap};
 
 static ACTIVE: AtomicPtr<Jit<'static, BrainfuckFrontend>> = AtomicPtr::new(ptr::null_mut());
 
@@ -251,9 +231,6 @@ pub fn install_fault_handler(jit: &Jit<'_, BrainfuckFrontend>) {
     #[cfg(windows)]
     windows::install();
 
-    #[cfg(target_os = "linux")]
-    linux::install();
-
-    #[cfg(target_os = "macos")]
-    macos::install();
+    #[cfg(unix)]
+    unix::install();
 }

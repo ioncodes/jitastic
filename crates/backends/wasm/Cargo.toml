@@ -1,0 +1,16 @@
+[package]
+name = "wasm"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+disasm = ["dep:wasmprinter"]
+verify-ir = ["jit-gir/verify-ir"]
+
+[dependencies]
+jit-gir = { path = "../../jit-gir" }
+jit-rt = { path = "../../jit-rt" }
+wasm-encoder = { version = "0.245.1", default-features = false }
+wasmprinter = { version = "0.245.1", default-features = false, optional = true }
+js-sys = "0.3.85"
+wasm-bindgen = "0.2.108"

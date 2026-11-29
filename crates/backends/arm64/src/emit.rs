@@ -1,7 +1,15 @@
-use std::fmt;
 use std::mem::offset_of;
 
 use dynasmrt::DynamicLabel;
+use jit_backend::link::{
+    self as shared, DISPATCH_SLOTS, DispatchEntry, LinkEnvironment, LinkedCode, RETURN_SLOTS,
+    Registers, Relocation, ReturnRing, RunContext,
+};
+use jit_backend::{
+    AssemblyError, BinaryOperation, CarryOperation, Comparison, FlagValue, LinkedFeature,
+    Operation, PatchKind, PatchSite, PinnedField, Predicate, Source, StateField, StateStore,
+    StoreValue,
+};
 use jit_gir::{Condition, FlagCondition, FloatCondition, Opcode, Type};
 use jit_mir::{
     Allocation, Edit, Emitter, Location, MachineFunction, PhysicalRegister, RegisterClass,
@@ -10,18 +18,17 @@ use jit_mir::{
 use jit_rt::MemoryAccessCallbacks;
 
 use crate::asm::{self, Cond, Fp, Logical, NZCV, Ops, SP, ZR, asm, fsized, sized};
-use crate::link::{
-    self, DISPATCH_SLOTS, DispatchEntry, LinkEnvironment, LinkedCode, RETURN_SLOTS, Registers,
-    Relocation, ReturnRing, RunContext,
-};
-use crate::{
-    BinaryOperation, CallingConvention, CarryOperation, Comparison, FlagValue, Instruction,
-    PatchKind, PatchSite, PinnedField, Predicate, Source, StateField, StateStore, StoreValue,
-};
+use crate::instruction::{argument_register, caller_saved};
+use crate::link::{self, CONTEXT, MEMORY, RUN};
+use crate::{Arm64, Instruction};
 
 pub(crate) const SCRATCH: u8 = 16;
 pub(crate) const SCRATCH2: u8 = 17;
 const VSCRATCH: u8 = 31;
+
+// Dispatch entries are read and written with one ldp or stp, which needs the
+// tag first and the link right after it.
+const _: () = assert!(offset_of!(DispatchEntry, tag) == 0 && offset_of!(DispatchEntry, link) == 8);
 
 pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 43] = [
     PhysicalRegister::float(0),
@@ -69,19 +76,6 @@ pub const ALLOCATABLE_REGISTERS: [PhysicalRegister; 43] = [
     PhysicalRegister::integer(28),
 ];
 
-pub type EntryPoint = unsafe extern "C" fn(*mut u8, *mut u8);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AssemblyError(pub String);
-
-impl fmt::Display for AssemblyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for AssemblyError {}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StoreSource {
     Location(Location),
@@ -93,10 +87,15 @@ struct ColdCall {
     arguments: Vec<Location>,
     destination: Option<PhysicalRegister>,
     return_bits: u32,
-    convention: CallingConvention,
+    live: RegisterSet,
     flushed: Vec<PinnedField>,
     reloaded: Vec<PinnedField>,
     resume: DynamicLabel,
+}
+
+enum Right {
+    Register(u8),
+    Immediate(u64),
 }
 
 enum ColdExit {
@@ -128,8 +127,7 @@ struct Edge {
 
 struct Assembler<'a, 'e> {
     ops: Ops,
-    convention: CallingConvention,
-    registers: &'a Registers,
+    registers: &'a Registers<Arm64>,
     environment: Option<&'a mut LinkEnvironment<'e>>,
     spill_offsets: Vec<i64>,
     remaining: usize,
@@ -142,54 +140,19 @@ struct Assembler<'a, 'e> {
     cold: Vec<ColdPath>,
     scratch_constant: Option<u64>,
     literals: Vec<(DynamicLabel, u64)>,
+    live: RegisterSet,
 }
 
-pub fn assemble(
+pub(crate) fn assemble(
     function: &MachineFunction<Instruction>,
     allocation: &Allocation,
-    convention: CallingConvention,
-) -> Result<Vec<u8>, AssemblyError> {
-    let registers = Registers::standalone(Vec::new());
-    let code = assemble_inner(function, allocation, convention, &registers, None)?;
-    Ok(code.bytes)
-}
-
-pub(crate) fn assemble_standalone(
-    function: &MachineFunction<Instruction>,
-    allocation: &Allocation,
-    convention: CallingConvention,
-    registers: &Registers,
-) -> Result<LinkedCode, AssemblyError> {
-    assemble_inner(function, allocation, convention, registers, None)
-}
-
-pub(crate) fn assemble_linked(
-    function: &MachineFunction<Instruction>,
-    allocation: &Allocation,
-    convention: CallingConvention,
-    registers: &Registers,
-    environment: &mut LinkEnvironment<'_>,
-) -> Result<LinkedCode, AssemblyError> {
-    assemble_inner(
-        function,
-        allocation,
-        convention,
-        registers,
-        Some(environment),
-    )
-}
-
-fn assemble_inner(
-    function: &MachineFunction<Instruction>,
-    allocation: &Allocation,
-    convention: CallingConvention,
-    registers: &Registers,
+    registers: &Registers<Arm64>,
     environment: Option<&mut LinkEnvironment<'_>>,
 ) -> Result<LinkedCode, AssemblyError> {
     let linked = environment.is_some();
     let spill_slots = allocation.spill_slots();
 
-    let mut used: RegisterSet = [registers.context, registers.memory]
+    let mut used: RegisterSet = [CONTEXT, MEMORY]
         .into_iter()
         .map(PhysicalRegister::integer)
         .collect();
@@ -201,9 +164,7 @@ fn assemble_inner(
     for index in 0..allocation.instruction_count() {
         for &register in allocation.registers(index) {
             if !registers.allocatable.contains(&register) {
-                return Err(AssemblyError(
-                    "allocation uses a reserved or unsupported register".into(),
-                ));
+                return Err(AssemblyError::ReservedRegister);
             }
 
             used.insert(register);
@@ -222,7 +183,7 @@ fn assemble_inner(
     }
 
     let saved: Vec<u8> = if !linked {
-        let clobbers = convention.clobbers();
+        let clobbers = caller_saved();
 
         used.iter()
             .filter(|&register| {
@@ -249,17 +210,13 @@ fn assemble_inner(
     }
 
     if linked && spill_bytes > link::FRAME_SIZE as usize {
-        return Err(AssemblyError(
-            "linked spills exceed the shared frame".into(),
-        ));
+        return Err(AssemblyError::LinkedFrameOverflow);
     }
 
     let frame = spill_bytes.next_multiple_of(16) as u64;
 
     if !linked && frame >= 4096 {
-        return Err(AssemblyError(
-            "stack frames requiring stack probes are not supported yet".into(),
-        ));
+        return Err(AssemblyError::StackProbe);
     }
 
     let mut ops = asm::new_ops();
@@ -267,7 +224,6 @@ fn assemble_inner(
 
     let mut assembler = Assembler {
         ops,
-        convention,
         registers,
         environment,
         spill_offsets,
@@ -280,6 +236,7 @@ fn assemble_inner(
         patch_sites: Vec::new(),
         cold: Vec::new(),
         scratch_constant: None,
+        live: RegisterSet::empty(),
         literals: Vec::new(),
     };
 
@@ -301,17 +258,16 @@ fn assemble_inner(
         }
 
         asm!(ops
-            ; mov X(registers.context), x0
-            ; mov X(registers.memory), x1
+            ; mov X(CONTEXT), x0
+            ; mov X(MEMORY), x1
         );
 
         for field in &registers.fields {
-            link::load_field(ops, registers.context, field)?;
+            link::load_field(ops, CONTEXT, field)?;
         }
     }
 
-    jit_mir::emit(function, allocation, &mut assembler)
-        .map_err(|error| AssemblyError(error.to_string()))?;
+    jit_mir::emit(function, allocation, &mut assembler)?;
 
     assembler.emit_cold_paths()?;
 
@@ -331,7 +287,7 @@ fn assemble_inner(
 
     if !linked {
         for field in &registers.fields {
-            link::store_field(&mut ops, registers.context, field)?;
+            link::store_field(&mut ops, CONTEXT, field)?;
         }
 
         if frame != 0 {
@@ -348,7 +304,7 @@ fn assemble_inner(
             ; ret
         );
     } else if epilogue_used || returns {
-        registers.exit_stub(&mut ops, None)?;
+        link::exit_stub(registers, &mut ops, None)?;
     }
 
     let linking = matches!(&environment, Some(environment) if environment.linking);
@@ -369,7 +325,7 @@ fn assemble_inner(
 
     if !stubs.is_empty() {
         asm::bind(&mut ops, tail);
-        registers.continue_with_scratch(&mut ops)?;
+        link::continue_with_scratch(registers, &mut ops)?;
     }
 
     if !literals.is_empty() {
@@ -396,7 +352,7 @@ fn assemble_inner(
     }
 
     Ok(LinkedCode {
-        bytes: asm::finalize(ops).map_err(AssemblyError)?,
+        bytes: asm::finalize(ops)?,
         edges,
         patch_sites,
     })
@@ -455,20 +411,18 @@ fn immediate_value(immediate: i32, wide: bool) -> u64 {
     }
 }
 
-fn width(bits: u32, what: &str) -> Result<bool, AssemblyError> {
+fn width(bits: u32, operation: Operation) -> Result<bool, AssemblyError> {
     match bits {
         32 => Ok(false),
         64 => Ok(true),
-        _ => Err(AssemblyError(format!("unsupported {what} width"))),
+        _ => Err(AssemblyError::UnsupportedWidth(operation)),
     }
 }
 
 impl Assembler<'_, '_> {
     fn register(&self, register: PhysicalRegister) -> Result<u8, AssemblyError> {
         if !self.registers.allocatable.contains(&register) {
-            return Err(AssemblyError(
-                "reserved or unsupported physical register".into(),
-            ));
+            return Err(AssemblyError::ReservedRegister);
         }
 
         Ok(register.number())
@@ -478,30 +432,20 @@ impl Assembler<'_, '_> {
         self.spill_offsets
             .get(slot.index())
             .copied()
-            .ok_or_else(|| AssemblyError("spill slot out of range".into()))
+            .ok_or(AssemblyError::SpillSlotOutOfRange)
     }
 
-    fn check_convention(&self, convention: CallingConvention) -> Result<(), AssemblyError> {
-        if convention != self.convention {
-            return Err(AssemblyError(
-                "call convention differs from the function convention".into(),
-            ));
-        }
-
-        Ok(())
-    }
-
-    fn scratch_other_than(&self, target: u8) -> Result<u8, AssemblyError> {
+    fn scratch_other_than(&self, target: u8, taken: Option<u8>) -> Result<u8, AssemblyError> {
         self.registers
             .allocatable
             .iter()
             .find(|register| {
-                register.class() == RegisterClass::Integer && register.number() != target
+                register.class() == RegisterClass::Integer
+                    && register.number() != target
+                    && Some(register.number()) != taken
             })
             .map(|register| register.number())
-            .ok_or_else(|| {
-                AssemblyError("not enough scratch registers for an indirect jump".into())
-            })
+            .ok_or(AssemblyError::IndirectJumpScratch)
     }
 
     fn branch_to_epilogue(&mut self, condition: Option<Cond>) {
@@ -516,24 +460,24 @@ impl Assembler<'_, '_> {
 
     fn jump_indirect(&mut self, target: u8, bits: u32, ring: bool) -> Result<(), AssemblyError> {
         let Some(environment) = self.environment.as_deref_mut() else {
-            return Err(AssemblyError("indirect jumps require linked code".into()));
+            return Err(AssemblyError::RequiresLinking(LinkedFeature::IndirectJumps));
         };
 
-        let run = self.registers.run;
+        let run = RUN;
         let next = offset_of!(RunContext, next) as u32;
         let status = offset_of!(RunContext, status) as u32;
         let exit = offset_of!(RunContext, exit) as u32;
-        let address = target;
-
-        let linking = environment.linking;
-        let cell = environment.cells.allocate(environment.empty) as u64;
         let shift = environment.dispatch_shift;
 
-        if linking {
-            let other = self.scratch_other_than(target)?;
-            let tag = offset_of!(DispatchEntry, tag) as u32;
-            let link = offset_of!(DispatchEntry, link) as u32;
-            let entries = offset_of!(ReturnRing, entries) as u32;
+        if environment.linking {
+            let cell = environment.cells.allocate(environment.empty) as u64;
+            let other = self.scratch_other_than(target, None)?;
+            let another = if ring {
+                self.scratch_other_than(target, Some(other))?
+            } else {
+                other
+            };
+            let entries = offset_of!(ReturnRing, entries) as i32;
             let dispatch = offset_of!(RunContext, dispatch) as u32;
             let ops = &mut self.ops;
 
@@ -544,12 +488,10 @@ impl Assembler<'_, '_> {
                     ; ldr X(SCRATCH), [X(run), #ring]
                     ; ldr X(SCRATCH2), [X(SCRATCH)]
                     ; add X(other), X(SCRATCH), X(SCRATCH2), lsl 4
-                    ; ldr X(other), [X(other), #entries + tag]
-                    ; cmp X(other), X(address)
+                    ; ldp X(other), X(another), [X(other), #entries]
+                    ; cmp X(other), X(target)
                     ; b.ne =>miss
-                    ; add X(other), X(SCRATCH), X(SCRATCH2), lsl 4
-                    ; ldr X(other), [X(other), #entries + link]
-                    ; ldr X(other), [X(other)]
+                    ; ldr X(other), [X(another)]
                     ; cbz X(other), =>miss
                     ; sub XSP(SCRATCH2), XSP(SCRATCH2), 1
                     ; and XSP(SCRATCH2), X(SCRATCH2), #RETURN_SLOTS as u64 - 1
@@ -563,36 +505,33 @@ impl Assembler<'_, '_> {
             let leave = asm::label(ops);
             asm::mov_imm(ops, true, SCRATCH, cell);
             asm!(ops
-                ; ldr X(SCRATCH2), [X(SCRATCH), #tag]
-                ; cmp X(SCRATCH2), X(address)
+                ; ldp X(SCRATCH2), X(other), [X(SCRATCH)]
+                ; cmp X(SCRATCH2), X(target)
                 ; b.ne =>tier2
-                ; ldr X(SCRATCH2), [X(SCRATCH), #link]
-                ; ldr X(SCRATCH2), [X(SCRATCH2)]
+                ; ldr X(SCRATCH2), [X(other)]
                 ; cbz X(SCRATCH2), =>tier2
                 ; br X(SCRATCH2)
                 ; =>tier2
             );
 
             if shift != 0 {
-                asm!(ops; lsr X(SCRATCH2), X(address), #shift);
+                asm!(ops; lsr X(SCRATCH2), X(target), #shift);
             } else {
-                asm!(ops; mov X(SCRATCH2), X(address));
+                asm!(ops; mov X(SCRATCH2), X(target));
             }
 
             if bits != 32 {
-                asm!(ops; eor X(SCRATCH2), X(SCRATCH2), X(address), lsr #link::KEY_MIX_SHIFT);
+                asm!(ops; eor X(SCRATCH2), X(SCRATCH2), X(target), lsr #shared::KEY_MIX_SHIFT);
             }
 
             asm!(ops
                 ; and XSP(SCRATCH2), X(SCRATCH2), #DISPATCH_SLOTS as u64 - 1
                 ; ldr X(other), [X(run), #dispatch]
                 ; add X(SCRATCH2), X(other), X(SCRATCH2), lsl 4
-                ; ldr X(other), [X(SCRATCH2), #tag]
-                ; cmp X(other), X(address)
+                ; ldp X(other), X(SCRATCH2), [X(SCRATCH2)]
+                ; cmp X(other), X(target)
                 ; b.ne =>leave
-                ; ldr X(SCRATCH2), [X(SCRATCH2), #link]
-                ; str X(address), [X(SCRATCH), #tag]
-                ; str X(SCRATCH2), [X(SCRATCH), #link]
+                ; stp X(target), X(SCRATCH2), [X(SCRATCH)]
                 ; ldr X(SCRATCH2), [X(SCRATCH2)]
                 ; cbz X(SCRATCH2), =>leave
                 ; br X(SCRATCH2)
@@ -601,8 +540,8 @@ impl Assembler<'_, '_> {
         }
 
         asm!(self.ops
-            ; str X(address), [X(run), #next]
-            ; movz X(SCRATCH), #link::CONTINUE as u32
+            ; str X(target), [X(run), #next]
+            ; movz X(SCRATCH), #shared::CONTINUE as u32
             ; str X(SCRATCH), [X(run), #status]
             ; ldr X(SCRATCH), [X(run), #exit]
             ; br X(SCRATCH)
@@ -613,8 +552,8 @@ impl Assembler<'_, '_> {
 
     fn push_return(&mut self, scratch: u8, address: u64) -> Result<(), AssemblyError> {
         let Some(environment) = self.environment.as_deref_mut() else {
-            return Err(AssemblyError(
-                "return stack pushes require linked code".into(),
+            return Err(AssemblyError::RequiresLinking(
+                LinkedFeature::ReturnStackPushes,
             ));
         };
 
@@ -627,7 +566,7 @@ impl Assembler<'_, '_> {
         let tag = entries + offset_of!(DispatchEntry, tag) as u32;
         let link = entries + offset_of!(DispatchEntry, link) as u32;
         let ring = offset_of!(RunContext, ring) as u32;
-        let run = self.registers.run;
+        let run = RUN;
         let literal = asm::label(&mut self.ops);
         self.literals.push((literal, cell));
         let ops = &mut self.ops;
@@ -652,7 +591,7 @@ impl Assembler<'_, '_> {
 
     fn jump(&mut self, target: u64) -> Result<(), AssemblyError> {
         if !self.linked {
-            return Err(AssemblyError("jumps require linked code".into()));
+            return Err(AssemblyError::RequiresLinking(LinkedFeature::Jumps));
         }
 
         let stub = match self.stubs.iter().find(|&&(known, _)| known == target) {
@@ -678,7 +617,7 @@ impl Assembler<'_, '_> {
         stores: Vec<(StateField, StoreSource)>,
     ) -> Result<(), AssemblyError> {
         if !self.linked {
-            return Err(AssemblyError("jumps require linked code".into()));
+            return Err(AssemblyError::RequiresLinking(LinkedFeature::Jumps));
         }
 
         let looping = self
@@ -715,9 +654,25 @@ impl Assembler<'_, '_> {
             return Ok(());
         }
 
-        let existing = self.cold.iter().find_map(|path| match path.exit {
-            ColdExit::Jump(known) if known == target && path.stores == stores => Some(path.entry),
-            _ => None,
+        self.cold_branch(branch, stores, ColdExit::Jump(target));
+
+        Ok(())
+    }
+
+    fn cold_branch(
+        &mut self,
+        branch: Branch,
+        stores: Vec<(StateField, StoreSource)>,
+        exit: ColdExit,
+    ) {
+        let existing = self.cold.iter().find_map(|path| {
+            let same_exit = match (&path.exit, &exit) {
+                (ColdExit::Return, ColdExit::Return) => true,
+                (ColdExit::Jump(known), ColdExit::Jump(target)) => known == target,
+                _ => false,
+            };
+
+            (same_exit && path.stores == stores).then_some(path.entry)
         });
 
         let entry = existing.unwrap_or_else(|| asm::label(&mut self.ops));
@@ -727,11 +682,9 @@ impl Assembler<'_, '_> {
             self.cold.push(ColdPath {
                 entry,
                 stores,
-                exit: ColdExit::Jump(target),
+                exit,
             });
         }
-
-        Ok(())
     }
 
     fn branch(&mut self, branch: Branch, label: DynamicLabel) {
@@ -763,7 +716,7 @@ impl Assembler<'_, '_> {
             if zero_test {
                 return Ok(Branch::Zero {
                     register: registers[0].number(),
-                    wide: width(comparison.bits, "comparison")?,
+                    wide: width(comparison.bits, Operation::Comparison)?,
                     nonzero: comparison.condition == Condition::Ne,
                 });
             }
@@ -781,7 +734,7 @@ impl Assembler<'_, '_> {
             return Ok(());
         }
 
-        let wide = width(comparison.bits, "comparison")?;
+        let wide = width(comparison.bits, Operation::Comparison)?;
         let left = registers[0].number();
         let ops = &mut self.ops;
 
@@ -841,7 +794,7 @@ impl Assembler<'_, '_> {
                 StoreValue::Constant(value) => StoreSource::Constant(value),
                 StoreValue::Register(_) => match locations.next() {
                     Some(&location) => StoreSource::Location(location),
-                    None => return Err(AssemblyError("missing state store location".into())),
+                    None => return Err(AssemblyError::MissingStoreLocation),
                 },
             };
 
@@ -849,20 +802,20 @@ impl Assembler<'_, '_> {
         }
 
         if locations.next().is_some() {
-            return Err(AssemblyError("unused state store location".into()));
+            return Err(AssemblyError::UnusedStoreLocation);
         }
 
         Ok(resolved)
     }
 
     fn store_state(&mut self, field: StateField, source: StoreSource) -> Result<(), AssemblyError> {
-        let context = self.registers.context;
+        let context = CONTEXT;
 
         match (field, source) {
             (StateField::Context(slot), source) => {
                 let size = match slot.bits {
                     8 | 16 | 32 | 64 => slot.bits / 8,
-                    _ => return Err(AssemblyError("unsupported state store width".into())),
+                    _ => return Err(AssemblyError::UnsupportedWidth(Operation::StateStore)),
                 };
 
                 let offset = i64::from(slot.offset);
@@ -890,8 +843,8 @@ impl Assembler<'_, '_> {
                         let float = register.class() == RegisterClass::Float;
 
                         if float && !matches!(size, 4 | 8) {
-                            return Err(AssemblyError(
-                                "unsupported floating point state store width".into(),
+                            return Err(AssemblyError::UnsupportedWidth(
+                                Operation::FloatStateStore,
                             ));
                         }
 
@@ -910,7 +863,7 @@ impl Assembler<'_, '_> {
             (StateField::Pinned(field), source) => {
                 self.scratch_constant = None;
                 let pinned = field.register.number();
-                let wide = width(field.slot.bits, "pinned field")?;
+                let wide = width(field.slot.bits, Operation::PinnedField)?;
 
                 match source {
                     StoreSource::Constant(value) => {
@@ -933,19 +886,36 @@ impl Assembler<'_, '_> {
     }
 
     fn cold_call(&mut self, call: ColdCall) -> Result<(), AssemblyError> {
-        self.check_convention(call.convention)?;
-
         for field in &call.flushed {
-            link::store_field(&mut self.ops, self.registers.context, field)?;
+            link::store_field(&mut self.ops, CONTEXT, field)?;
         }
 
-        let clobbers = call.convention.clobbers();
+        // Only caller saved registers that hold values live after the call
+        // need to survive it. The destination is overwritten anyway. Register
+        // arguments that sit in an argument register written before them are
+        // saved too so they can be read back from the stack.
+        let clobbers = caller_saved();
+        let mut saved = call.live;
+
+        for location in &call.arguments {
+            if let Location::Register(register) = *location
+                && register.class() == RegisterClass::Integer
+                && usize::from(register.number()) <= call.arguments.len()
+            {
+                saved.insert(register);
+            }
+        }
+
         let (integers, floats): (Vec<_>, Vec<_>) = self
             .registers
             .allocatable
             .iter()
             .copied()
-            .filter(|&register| clobbers.contains(register))
+            .filter(|&register| {
+                clobbers.contains(register)
+                    && saved.contains(register)
+                    && Some(register) != call.destination
+            })
             .partition(|register| register.class() == RegisterClass::Integer);
 
         let float_base = (integers.len() * 8).next_multiple_of(16);
@@ -967,12 +937,12 @@ impl Assembler<'_, '_> {
             asm!(self.ops; str Q(register), [sp, #float_offset(index)]);
         }
 
-        let first = call.convention.argument_register(0).unwrap().number();
-        asm!(self.ops; mov X(first), X(self.registers.context));
+        let first = argument_register(0).unwrap().number();
+        asm!(self.ops; mov X(first), X(CONTEXT));
 
         for (index, &location) in call.arguments.iter().enumerate() {
-            let Some(argument) = call.convention.argument_register(index + 1) else {
-                return Err(AssemblyError("too many host call arguments".into()));
+            let Some(argument) = argument_register(index + 1) else {
+                return Err(AssemblyError::TooManyHostArguments);
             };
 
             let argument = argument.number();
@@ -1004,7 +974,7 @@ impl Assembler<'_, '_> {
         }
 
         for (index, &register) in integers.iter().enumerate() {
-            if Some(register) != call.destination {
+            if call.live.contains(register) {
                 let register = self.register(register)?;
                 asm!(self.ops; ldr X(register), [sp, #integer_offset(index)]);
             }
@@ -1025,7 +995,7 @@ impl Assembler<'_, '_> {
         }
 
         for field in &call.reloaded {
-            link::load_field(&mut self.ops, self.registers.context, field)?;
+            link::load_field(&mut self.ops, CONTEXT, field)?;
         }
 
         let resume = call.resume;
@@ -1060,22 +1030,15 @@ impl Assembler<'_, '_> {
         Ok(())
     }
 
-    fn call_memory(
-        &mut self,
-        size: u32,
-        convention: CallingConvention,
-        callback: usize,
-    ) -> Result<(), AssemblyError> {
-        self.check_convention(convention)?;
-
+    fn call_memory(&mut self, size: u32, callback: usize) -> Result<(), AssemblyError> {
         if !matches!(size, 1 | 2 | 4 | 8) {
-            return Err(AssemblyError("invalid memory access size".into()));
+            return Err(AssemblyError::InvalidSize(Operation::MemoryAccess));
         }
 
-        let memory = self.registers.memory;
+        let memory = MEMORY;
         let user = offset_of!(MemoryAccessCallbacks, user_context) as u32;
-        let first = convention.argument_register(0).unwrap().number();
-        let third = convention.argument_register(2).unwrap().number();
+        let first = argument_register(0).unwrap().number();
+        let third = argument_register(2).unwrap().number();
 
         asm!(self.ops
             ; ldr X(first), [X(memory), #user]
@@ -1096,13 +1059,13 @@ impl Assembler<'_, '_> {
         right: Source,
         registers: &[PhysicalRegister],
     ) -> Result<(), AssemblyError> {
-        let wide = width(bits, "arithmetic")?;
+        let wide = width(bits, Operation::Arithmetic)?;
         let flags = output_flags.is_some() || sets_zero;
         let left = registers[0].number();
 
         let (right, destination_index) = match right {
-            Source::Register(_) => (Ok(registers[1].number()), 2),
-            Source::Immediate(immediate) => (Err(immediate_value(immediate, wide)), 1),
+            Source::Register(_) => (Right::Register(registers[1].number()), 2),
+            Source::Immediate(immediate) => (Right::Immediate(immediate_value(immediate, wide)), 1),
         };
 
         let destination = registers[destination_index].number();
@@ -1114,12 +1077,12 @@ impl Assembler<'_, '_> {
                 let subtract = matches!(operation, BinaryOperation::Subtract);
 
                 let right = match right {
-                    Ok(right) => Some(right),
-                    Err(value) if asm::arithmetic_encodable(value) => {
+                    Right::Register(right) => Some(right),
+                    Right::Immediate(value) if asm::arithmetic_encodable(value) => {
                         asm::addsub_imm(ops, wide, subtract, flags, destination, left, value);
                         None
                     }
-                    Err(value)
+                    Right::Immediate(value)
                         if output_flags.is_none()
                             && asm::arithmetic_encodable(value.wrapping_neg() & mask) =>
                     {
@@ -1127,7 +1090,7 @@ impl Assembler<'_, '_> {
                         asm::addsub_imm(ops, wide, !subtract, flags, destination, left, negated);
                         None
                     }
-                    Err(value) => {
+                    Right::Immediate(value) => {
                         asm::mov_imm(ops, wide, SCRATCH, value);
                         Some(SCRATCH)
                     }
@@ -1158,17 +1121,17 @@ impl Assembler<'_, '_> {
                 };
 
                 let right = match right {
-                    Ok(right) => Some(right),
-                    Err(value) if logical == Logical::Eor && value == mask => {
+                    Right::Register(right) => Some(right),
+                    Right::Immediate(value) if logical == Logical::Eor && value == mask => {
                         sized!(ops, wide; mvn R(destination), R(left));
                         None
                     }
-                    Err(value)
+                    Right::Immediate(value)
                         if asm::logical_imm(ops, logical, wide, destination, left, value) =>
                     {
                         None
                     }
-                    Err(value) => {
+                    Right::Immediate(value) => {
                         asm::mov_imm(ops, wide, SCRATCH, value);
                         Some(SCRATCH)
                     }
@@ -1193,10 +1156,13 @@ impl Assembler<'_, '_> {
                 }
             }
             BinaryOperation::Multiply => {
-                let right = right.unwrap_or_else(|value| {
-                    asm::mov_imm(ops, wide, SCRATCH, value);
-                    SCRATCH
-                });
+                let right = match right {
+                    Right::Register(right) => right,
+                    Right::Immediate(value) => {
+                        asm::mov_imm(ops, wide, SCRATCH, value);
+                        SCRATCH
+                    }
+                };
 
                 sized!(ops, wide; mul R(destination), R(left), R(right));
             }
@@ -1204,7 +1170,7 @@ impl Assembler<'_, '_> {
             | BinaryOperation::ShiftRightLogical
             | BinaryOperation::ShiftRightArithmetic
             | BinaryOperation::RotateRight => match right {
-                Ok(count) => match operation {
+                Right::Register(count) => match operation {
                     BinaryOperation::ShiftLeft => {
                         sized!(ops, wide; lsl R(destination), R(left), R(count))
                     }
@@ -1216,7 +1182,7 @@ impl Assembler<'_, '_> {
                     }
                     _ => sized!(ops, wide; ror R(destination), R(left), R(count)),
                 },
-                Err(count) => {
+                Right::Immediate(count) => {
                     let count = (count % u64::from(bits)) as u32;
 
                     match operation {
@@ -1307,14 +1273,14 @@ impl Assembler<'_, '_> {
                     ; bsl V(VSCRATCH).B16, V(left).B16, V(right).B16
                     ; mov V(destination).B16, V(VSCRATCH).B16
                 ),
-                _ => return Err(AssemblyError("unsupported floating point operation".into())),
+                _ => return Err(AssemblyError::UnsupportedFloatOperation),
             }
 
             return Ok(());
         }
 
-        let fp = Fp::from_bits(bits)
-            .ok_or_else(|| AssemblyError("unsupported floating point width".into()))?;
+        let fp =
+            Fp::from_bits(bits).ok_or(AssemblyError::UnsupportedWidth(Operation::FloatingPoint))?;
 
         match operation {
             Opcode::Fadd => fsized!(ops, fp; fadd F(destination), F(left), F(right)),
@@ -1329,7 +1295,7 @@ impl Assembler<'_, '_> {
                 fsized!(ops, fp; fcmp F(left), F(right));
                 asm::fcsel(ops, fp, destination, left, right, Cond::Gt);
             }
-            _ => return Err(AssemblyError("unsupported floating point operation".into())),
+            _ => return Err(AssemblyError::UnsupportedFloatOperation),
         }
 
         Ok(())
@@ -1367,9 +1333,7 @@ impl Assembler<'_, '_> {
             (Opcode::Fsqrt, Type::F32, Type::F32) => asm!(ops; fsqrt S(destination), S(source)),
             (Opcode::Fsqrt, Type::F64, Type::F64) => asm!(ops; fsqrt D(destination), D(source)),
             _ => {
-                return Err(AssemblyError(
-                    "unsupported floating point unary operation".into(),
-                ));
+                return Err(AssemblyError::UnsupportedFloatOperation);
             }
         }
 
@@ -1384,11 +1348,11 @@ impl Assembler<'_, '_> {
         value: PhysicalRegister,
     ) -> Result<(), AssemblyError> {
         if !matches!(size, 1 | 2 | 4 | 8) {
-            return Err(AssemblyError("invalid memory access size".into()));
+            return Err(AssemblyError::InvalidSize(Operation::MemoryAccess));
         }
 
         let offset = asm::offset(&self.ops);
-        let memory = self.registers.memory;
+        let memory = MEMORY;
 
         asm::ldst_register(
             &mut self.ops,
@@ -1418,6 +1382,10 @@ impl Assembler<'_, '_> {
 impl Emitter<Instruction> for Assembler<'_, '_> {
     type Error = AssemblyError;
 
+    fn live_registers(&mut self, live: RegisterSet) {
+        self.live = live;
+    }
+
     fn emit_instruction(
         &mut self,
         instruction: &Instruction,
@@ -1427,11 +1395,11 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
         self.remaining -= 1;
 
         let register = |index: usize| registers[index].number();
-        let context = self.registers.context;
+        let context = CONTEXT;
 
         match *instruction {
             Instruction::Divide { signed, bits, .. } => {
-                let wide = width(bits, "division")?;
+                let wide = width(bits, Operation::Division)?;
                 let (dividend, divisor, destination) = (register(0), register(1), register(2));
 
                 if signed {
@@ -1441,8 +1409,8 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 }
             }
             Instruction::FloatMultiplyAdd { bits, subtract, .. } => {
-                let fp = Fp::from_bits(bits)
-                    .ok_or_else(|| AssemblyError("unsupported fma width".into()))?;
+                let fp =
+                    Fp::from_bits(bits).ok_or(AssemblyError::UnsupportedWidth(Operation::Fma))?;
                 let (left, right, addend, destination) =
                     (register(0), register(1), register(2), register(3));
 
@@ -1455,9 +1423,8 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
             Instruction::FloatCompare {
                 condition, bits, ..
             } => {
-                let fp = Fp::from_bits(bits).ok_or_else(|| {
-                    AssemblyError("unsupported floating point comparison width".into())
-                })?;
+                let fp = Fp::from_bits(bits)
+                    .ok_or(AssemblyError::UnsupportedWidth(Operation::FloatComparison))?;
                 fsized!(self.ops, fp; fcmp F(register(0)), F(register(1)));
                 asm::cset(&mut self.ops, register(2), float_code(condition));
             }
@@ -1491,7 +1458,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 };
 
                 if !valid {
-                    return Err(AssemblyError("unsupported context access width".into()));
+                    return Err(AssemblyError::UnsupportedWidth(Operation::ContextAccess));
                 }
 
                 let offset = i64::from(offset);
@@ -1506,7 +1473,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 );
             }
             Instruction::Constant { bits, value, .. } => {
-                let wide = width(bits, "constant")?;
+                let wide = width(bits, Operation::Constant)?;
                 asm::mov_imm(&mut self.ops, wide, register(0), value);
             }
             Instruction::ContextAddress { .. } => {
@@ -1541,7 +1508,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 right,
                 ..
             } => {
-                let wide = width(bits, "arithmetic")?;
+                let wide = width(bits, Operation::Arithmetic)?;
                 let left = register(0);
 
                 let (right, carry) = match right {
@@ -1555,10 +1522,9 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
 
                 let (carry, destination) = (register(carry), register(carry + 1));
 
-                asm!(self.ops
-                    ; and WSP(SCRATCH2), W(carry), 1
-                    ; cmp WSP(SCRATCH2), 1
-                );
+                // Booleans are zero or one, so comparing against one sets the
+                // host carry exactly when the carry input is set.
+                asm!(self.ops; cmp WSP(carry), 1);
 
                 if matches!(operation, CarryOperation::Subtract) {
                     sized!(self.ops, wide; sbcs R(destination), R(left), R(right));
@@ -1602,7 +1568,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 let destination = register(count - 1);
 
                 if registers[count - 1].class() != RegisterClass::Float {
-                    let wide = width(bits, "select")?;
+                    let wide = width(bits, Operation::Select)?;
                     asm::csel(
                         &mut self.ops,
                         wide,
@@ -1628,19 +1594,15 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
             | Instruction::LoadDirect { size, bits, .. }
                 if !matches!(bits, 32 | 64) || size * 8 > bits =>
             {
-                return Err(AssemblyError("invalid memory load width".into()));
+                return Err(AssemblyError::InvalidWidth(Operation::MemoryLoad));
             }
-            Instruction::LoadMemory {
-                size, convention, ..
-            } => {
+            Instruction::LoadMemory { size, .. } => {
                 let read = offset_of!(MemoryAccessCallbacks, read);
-                self.call_memory(size, convention, read)?;
+                self.call_memory(size, read)?;
             }
-            Instruction::StoreMemory {
-                size, convention, ..
-            } => {
+            Instruction::StoreMemory { size, .. } => {
                 let write = offset_of!(MemoryAccessCallbacks, write);
-                self.call_memory(size, convention, write)?;
+                self.call_memory(size, write)?;
             }
             Instruction::LoadDirect { size, .. } => {
                 self.direct_access(true, size, registers[0], registers[1])?
@@ -1667,7 +1629,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
             }
             Instruction::StoreContextZero { bits, offset } => {
                 if !matches!(bits, 8 | 16 | 32 | 64) {
-                    return Err(AssemblyError("unsupported context access width".into()));
+                    return Err(AssemblyError::UnsupportedWidth(Operation::ContextAccess));
                 }
 
                 link::access(
@@ -1675,7 +1637,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     false,
                     bits / 8,
                     ZR,
-                    self.registers.context,
+                    CONTEXT,
                     i64::from(offset),
                     false,
                 );
@@ -1692,7 +1654,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 };
 
                 if !valid {
-                    return Err(AssemblyError("invalid host access size".into()));
+                    return Err(AssemblyError::InvalidSize(Operation::HostAccess));
                 }
 
                 let (address, value) = (register(0), register(1));
@@ -1710,7 +1672,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     ),
                     4 => asm!(self.ops; rev W(destination), W(source)),
                     8 => asm!(self.ops; rev X(destination), X(source)),
-                    _ => return Err(AssemblyError("invalid byte swap size".into())),
+                    _ => return Err(AssemblyError::InvalidSize(Operation::ByteSwap)),
                 }
             }
             Instruction::ZeroExtend { bits, .. } => {
@@ -1720,7 +1682,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     8 => asm!(self.ops; uxtb W(destination), W(source)),
                     16 => asm!(self.ops; uxth W(destination), W(source)),
                     32 => asm!(self.ops; mov W(destination), W(source)),
-                    _ => return Err(AssemblyError("invalid zero extension width".into())),
+                    _ => return Err(AssemblyError::InvalidWidth(Operation::ZeroExtension)),
                 }
             }
             Instruction::SignExtend {
@@ -1736,23 +1698,20 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     (8, 64) => asm!(self.ops; sxtb X(destination), W(source)),
                     (16, 64) => asm!(self.ops; sxth X(destination), W(source)),
                     (32, 64) => asm!(self.ops; sxtw X(destination), W(source)),
-                    _ => return Err(AssemblyError("invalid sign extension width".into())),
+                    _ => return Err(AssemblyError::InvalidWidth(Operation::SignExtension)),
                 }
             }
             Instruction::CountLeadingZeros { bits, .. } => {
-                let wide = width(bits, "count")?;
+                let wide = width(bits, Operation::Count)?;
                 sized!(self.ops, wide; clz R(register(1)), R(register(0)));
             }
             Instruction::Call {
                 address,
                 return_bits,
-                convention,
                 ..
             } => {
-                self.check_convention(convention)?;
-
                 if address == 0 || !matches!(return_bits, 0 | 32 | 64) {
-                    return Err(AssemblyError("invalid host call".into()));
+                    return Err(AssemblyError::InvalidHostCall);
                 }
 
                 asm::mov_imm(&mut self.ops, true, SCRATCH, address as u64);
@@ -1768,14 +1727,13 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 destination,
                 address,
                 return_bits,
-                convention,
                 ref stores,
                 ref flushed,
                 ref reloaded,
                 ..
             } => {
                 if address == 0 || !matches!(return_bits, 0 | 32 | 64) {
-                    return Err(AssemblyError("invalid host call".into()));
+                    return Err(AssemblyError::InvalidHostCall);
                 }
 
                 let condition = self.predicate(&condition, registers)?;
@@ -1802,7 +1760,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                         arguments: argument_locations.to_vec(),
                         destination,
                         return_bits,
-                        convention,
+                        live: self.live,
                         flushed: flushed.clone(),
                         reloaded: reloaded.clone(),
                         resume,
@@ -1821,20 +1779,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                     self.branch(branch, epilogue);
                 } else {
                     let stores = Self::cold_stores(stores, locations)?;
-                    let existing = self.cold.iter().find_map(|path| {
-                        (matches!(path.exit, ColdExit::Return) && path.stores == stores)
-                            .then_some(path.entry)
-                    });
-                    let entry = existing.unwrap_or_else(|| asm::label(&mut self.ops));
-                    self.branch(branch, entry);
-
-                    if existing.is_none() {
-                        self.cold.push(ColdPath {
-                            entry,
-                            stores,
-                            exit: ColdExit::Return,
-                        });
-                    }
+                    self.cold_branch(branch, stores, ColdExit::Return);
                 }
             }
             Instruction::JumpIf {
@@ -1845,11 +1790,6 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
                 let branch = self.branch_predicate(&condition, registers)?;
                 let stores = Self::cold_stores(stores, locations)?;
                 self.jump_if(branch, target, stores)?;
-            }
-            Instruction::JumpIfMemory { .. } => {
-                return Err(AssemblyError(
-                    "memory comparisons are not fused on arm64".into(),
-                ));
             }
             Instruction::Jump { target } => self.jump(target)?,
             Instruction::JumpIndirect { bits, .. } => {
@@ -1873,7 +1813,7 @@ impl Emitter<Instruction> for Assembler<'_, '_> {
         to: PhysicalRegister,
     ) -> Result<(), AssemblyError> {
         if from.class() != to.class() {
-            return Err(AssemblyError("register move class mismatch".into()));
+            return Err(AssemblyError::RegisterClassMismatch);
         }
 
         let class = from.class();

@@ -4,6 +4,7 @@ use crate::ir::write_joined;
 use crate::{HostFunctionId, SlotSet, Type};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct Effects {
     pub reads: SlotSet,
     pub writes: SlotSet,

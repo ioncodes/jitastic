@@ -270,7 +270,6 @@ pub fn mov_imm(ops: &mut Ops, wide: bool, rd: u8, value: u64) {
     let value = if wide { value } else { value & 0xffff_ffff };
     let wide = wide && value > 0xffff_ffff;
     let halves = if wide { 4 } else { 2 };
-    let mask = if wide { u64::MAX } else { 0xffff_ffff };
     let half = |index: u32| ((value >> (index * 16)) & 0xffff) as u32;
 
     let zeros = (0..halves).filter(|&index| half(index) == 0).count();
@@ -324,10 +323,7 @@ pub fn mov_imm(ops: &mut Ops, wide: bool, rd: u8, value: u64) {
         }
     }
 
-    debug_assert!(
-        !first,
-        "constant {value:#x} masked by {mask:#x} emitted nothing"
-    );
+    debug_assert!(!first, "constant {value:#x} emitted nothing");
 }
 
 fn movz(ops: &mut Ops, wide: bool, rd: u8, imm: u32, shift: u32) {
@@ -440,8 +436,9 @@ pub fn ldst_fp(ops: &mut Ops, load: bool, size: u32, rt: u8, rn: u8, offset: i64
     true
 }
 
-pub fn finalize(ops: Ops) -> Result<Vec<u8>, String> {
-    ops.finalize().map_err(|error| error.to_string())
+pub fn finalize(ops: Ops) -> Result<Vec<u8>, jit_backend::AssemblyError> {
+    ops.finalize()
+        .map_err(|error| jit_backend::AssemblyError::Encoder(error.to_string()))
 }
 
 pub fn branch_word(link: bool, from: usize, to: usize) -> Option<u32> {

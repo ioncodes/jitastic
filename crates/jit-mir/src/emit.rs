@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::{
     Allocation, Edit, Location, MachineFunction, MachineInstruction, Operand, PhysicalRegister,
-    SpillSlot,
+    RegisterSet, SpillSlot,
 };
 
 pub trait Emitter<I: MachineInstruction> {
@@ -24,6 +24,11 @@ pub trait Emitter<I: MachineInstruction> {
     fn emit_spill(&mut self, from: PhysicalRegister, slot: SpillSlot) -> Result<(), Self::Error>;
 
     fn emit_reload(&mut self, slot: SpillSlot, to: PhysicalRegister) -> Result<(), Self::Error>;
+
+    /// Receives the registers live after the next instruction, called right
+    /// before [`Self::emit_instruction`] for instructions that
+    /// [`MachineInstruction::needs_live_registers`].
+    fn live_registers(&mut self, _live: RegisterSet) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +115,10 @@ pub fn emit<I: MachineInstruction, E: Emitter<I>>(
                 Edit::Reload { slot, to } => emitter.emit_reload(slot, to),
             }
             .map_err(EmitError::Backend)?;
+        }
+
+        if instruction.needs_live_registers() {
+            emitter.live_registers(allocation.live_registers(index));
         }
 
         emitter

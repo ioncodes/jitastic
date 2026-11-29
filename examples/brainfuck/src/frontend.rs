@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::mem::offset_of;
 
-use jit_gir::{
+use jitastic::jit_gir::{
     Condition, Effects, Endian, Frontend, FunctionBuilder, Guest, GuestLayoutBuilder, GuestMem,
     GuestMemory, HostFunctionId, HostFunctions, Opcode, Slot, SlotSet, Type,
 };

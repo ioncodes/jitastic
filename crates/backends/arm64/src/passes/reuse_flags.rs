@@ -1,3 +1,4 @@
+use jit_backend::passes::FlagInstruction;
 use jit_gir::Condition;
 use jit_mir::{MachineFunction, MachineInstruction, VirtualRegister};
 
@@ -15,37 +16,6 @@ struct Zero {
 struct Available {
     comparison: Option<Comparison>,
     zero: Option<Zero>,
-}
-
-fn preserves_flags(instruction: &Instruction) -> bool {
-    if instruction.preserves_flags() {
-        return true;
-    }
-
-    match instruction {
-        Instruction::Binary {
-            operation,
-            output_flags: None,
-            ..
-        } => !matches!(
-            operation,
-            BinaryOperation::Add | BinaryOperation::Subtract | BinaryOperation::And
-        ),
-        Instruction::LoadDirect { .. }
-        | Instruction::StoreDirect { .. }
-        | Instruction::StoreDirectZero { .. }
-        | Instruction::ExtractBits { .. }
-        | Instruction::InsertBits { .. }
-        | Instruction::LoadHost { .. }
-        | Instruction::StoreHost { .. }
-        | Instruction::ByteSwap { .. }
-        | Instruction::ZeroExtend { .. }
-        | Instruction::SignExtend { .. }
-        | Instruction::CountLeadingZeros { .. }
-        | Instruction::ExtractLane { .. }
-        | Instruction::Shuffle { .. } => true,
-        _ => false,
-    }
 }
 
 pub(super) fn run(function: &mut MachineFunction<Instruction>) {
@@ -136,7 +106,7 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
                     }),
                 };
             }
-            _ if !preserves_flags(instruction) => available = Available::default(),
+            _ if !instruction.preserves_flags() => available = Available::default(),
             _ => {}
         }
 

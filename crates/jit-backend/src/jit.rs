@@ -14,28 +14,36 @@ use jit_gir::{
 use jit_mir::{Allocation, AllocationError, LocalAllocator, MachineFunction};
 use jit_rt::{CodeArena, DataMemory, Fastmem, MemoryAccess};
 
-use crate::emit::{assemble_linked, assemble_standalone};
 use crate::fault::{FaultPolicy, FaultState, Patches};
 use crate::link::{
-    self, DISPATCH_SLOTS, DispatchEntry, DispatchTable, EntryCell, LinkEnvironment, LinkTable,
-    LinkedEntry, Patch, Registers, ReturnRing, RunContext, RunEntry, SiteCells,
+    self, DISPATCH_SLOTS, DispatchEntry, DispatchTable, EntryCell, EntryPoint, LinkEnvironment,
+    LinkTable, LinkedEntry, Patch, Registers, Relocation, ReturnRing, RunContext, RunEntry,
+    SiteCells,
 };
 use crate::patch::{FaultError, FaultStatistics};
 use crate::{
-    AssemblyError, CallingConvention, ContextSlot, EntryPoint, FaultResult, Instruction,
-    LowerError, Lowerer, PatchSite, PinnedField, Trampoline, TrampolineInstance,
-    collect_trampolines,
+    AssemblyError, Backend, ContextSlot, FaultResult, LowerError, PatchSite, PinnedField,
+    Trampoline, TrampolineInstance, collect_trampolines,
 };
 
+/// The outcome of [`Jit::precompile`].
 #[derive(Debug, Default)]
 pub struct Compilation {
+    /// Whether a new block was compiled. It is false when the block was already cached.
     pub compiled: bool,
+    /// Dependencies that no cached block had before this compilation.
+    ///
+    /// These are the dependencies a caller starts watching for writes, for example by write
+    /// protecting their pages.
     pub activated_dependencies: Vec<CodeDependency>,
 }
 
+/// The blocks and dependencies an invalidation or [`Jit::clear`] removed.
 #[derive(Debug)]
 pub struct Invalidation<L> {
+    /// Locations of the blocks that were removed from the cache.
     pub locations: Vec<L>,
+    /// Dependencies that no cached block has anymore and need no further watching.
     pub released_dependencies: Vec<CodeDependency>,
 }
 
@@ -48,48 +56,117 @@ impl<L> Default for Invalidation<L> {
     }
 }
 
+/// Settings for a [`Compiler`] or [`Jit`].
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct Config {
+    /// How generated code reaches guest memory. Defaults to [`MemoryAccess::Direct`].
+    ///
+    /// The [`DataMemory`] passed at compile and run time must use the matching variant.
     pub access: MemoryAccess,
-    pub memory_effects: Effects,
-    pub linking: bool,
-    pub arena_capacity: usize,
-    pub max_block_instructions: usize,
-    pub optimizations: Optimizations,
-    pub pinned: SlotSet,
+    /// Right shift applied to a location key before it indexes the dispatch table. Defaults to 0.
+    ///
+    /// Set it to the log2 of the guest instruction alignment so that aligned locations spread over
+    /// the whole table.
     pub dispatch_shift: u32,
+    /// How many faults a fastmem access may redirect to the callbacks before its code is rewritten.
+    /// Defaults to 0.
+    ///
+    /// The count is kept per access. With 0 the first fault rewrites the access.
     pub fault_patch_threshold: u32,
+    /// Whether [`Jit`] blocks jump to each other directly instead of returning to the dispatcher.
+    /// Defaults to true.
+    pub linking: bool,
+    /// Size of the executable code arena in bytes, rounded up to whole pages. Defaults to 16 MiB.
+    ///
+    /// Compilation fails with [`JitError::Arena`] once the arena is full.
+    pub arena_capacity: usize,
+    /// Maximum number of guest instructions a [`Jit`] translates into one block. Defaults to 64.
+    ///
+    /// It must not be zero. [`Compiler`] ignores it.
+    pub max_block_instructions: usize,
+    /// Guest slots the memory callbacks may read or write, and whether they may exit. Defaults to
+    /// [`Effects::ALL`].
+    ///
+    /// Only used with [`MemoryAccess::Callbacks`] and [`MemoryAccess::Fastmem`].
+    pub memory_effects: Effects,
+    /// Slots kept in host registers instead of the guest state while generated code runs. Defaults
+    /// to none.
+    ///
+    /// Each slot must be a full width `I32` or `I64` slot that overlaps no other slot, and the
+    /// backend limits how many can be pinned. See [`PinError`].
+    pub pinned: SlotSet,
+    pub optimizations: Optimizations,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             access: MemoryAccess::Direct,
-            memory_effects: Effects::ALL,
+            dispatch_shift: 0,
+            fault_patch_threshold: 0,
             linking: true,
             arena_capacity: 16 << 20,
             max_block_instructions: 64,
-            optimizations: Optimizations::default(),
+            memory_effects: Effects::ALL,
             pinned: SlotSet::empty(),
-            dispatch_shift: 0,
-            fault_patch_threshold: 0,
+            optimizations: Optimizations::default(),
         }
     }
 }
 
+/// An error from creating, compiling or running a [`Compiler`] or [`Jit`].
 #[derive(Debug)]
 pub enum JitError {
+    /// The code arena could not be mapped or written, or it is full.
     Arena(io::Error),
+    /// Rewriting already emitted code failed.
+    ///
+    /// The [`Jit`] then refuses to run or change its cache until [`Jit::clear`] is called.
     Patch(io::Error),
+    /// An earlier [`JitError::Patch`] left the cache unusable. Call [`Jit::clear`] to recover.
     CacheUnavailable,
+    /// The named slot lies outside the state type.
     Layout(&'static str),
+    /// The guest address space does not fit the host address space, which `Direct` and `Fastmem`
+    /// access require.
     AddressSpace,
-    Pin(&'static str),
+    Pin(PinError),
+    /// The guest memory buffer is smaller than the address space plus the widest access of the
+    /// compiled blocks.
+    ///
+    /// Holds the key of the location that was about to run.
     Memory(u64),
+    /// The frontend decoded no instruction at the location with this key.
     Translate(u64),
     Lower(LowerError),
     Allocate(AllocationError),
     Assemble(AssemblyError),
+}
+
+/// Why a guest slot cannot be pinned to a host register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinError {
+    OutOfRange,
+    /// More slots are pinned than the backend has registers for.
+    TooMany,
+    /// The slot is not a full width `I32` or `I64` slot.
+    Type,
+    Overlap,
+    /// The slot offset does not fit a signed 32 bit displacement.
+    Offset,
+}
+
+impl fmt::Display for PinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::OutOfRange => "pinned slot is out of range",
+            Self::TooMany => "too many pinned slots",
+            Self::Type => "pinned slot must be I32 or I64",
+            Self::Overlap => "pinned slot overlaps another slot",
+            Self::Offset => "pinned slot offset exceeds signed displacement",
+        })
+    }
 }
 
 impl fmt::Display for JitError {
@@ -178,11 +255,11 @@ impl LinkedBlock {
     }
 }
 
-fn create_trampoline(
+fn create_trampoline<B: Backend>(
     arena: &CodeArena,
-    registers: &Registers,
+    registers: &Registers<B>,
 ) -> Result<(RunEntry, *const u8), JitError> {
-    let (code, exit) = link::trampoline(CallingConvention::native(), registers)?;
+    let (code, exit) = B::entry_trampoline(registers)?;
     let entry = arena.allocate(&code)?;
 
     Ok(unsafe {
@@ -193,20 +270,19 @@ fn create_trampoline(
     })
 }
 
-#[derive(Default)]
-struct Pipeline {
+struct Pipeline<B: Backend> {
     optimizations: Optimizations,
-    lowerer: Lowerer,
+    lowerer: B::Lowerer,
     allocator: LocalAllocator,
     allocation: Allocation,
     access_size: u32,
 }
 
-impl Pipeline {
+impl<B: Backend> Pipeline<B> {
     fn run(
         &mut self,
         guest: &Guest,
-        registers: &Registers,
+        registers: &Registers<B>,
         function: &Function,
     ) -> Result<(), JitError> {
         #[cfg(feature = "verify-ir")]
@@ -222,8 +298,8 @@ impl Pipeline {
 
         self.access_size = access_size;
 
-        let machine = self.lowerer.lower(function, guest)?;
-        crate::passes::optimize(machine, self.optimizations);
+        let machine = B::lower(&mut self.lowerer, function, guest)?;
+        B::optimize(machine, self.optimizations);
 
         self.allocator
             .allocate(machine, &registers.allocatable, &mut self.allocation)?;
@@ -231,11 +307,12 @@ impl Pipeline {
         Ok(())
     }
 
-    fn machine(&self) -> &MachineFunction<Instruction> {
-        self.lowerer.function()
+    fn machine(&self) -> &MachineFunction<B::Instruction> {
+        B::lowered(&self.lowerer)
     }
 }
 
+/// The GIR, MIR and machine code of one block, returned by [`Jit::listing`].
 #[derive(Clone, Debug, Default)]
 pub struct Listing {
     pub gir: String,
@@ -243,23 +320,31 @@ pub struct Listing {
     pub code: Vec<u8>,
 }
 
-pub struct Block<S> {
+/// A function compiled by [`Compiler::compile`] that runs on a state of type `S`.
+///
+/// It keeps the code arena alive and may outlive its compiler.
+pub struct Block<B: Backend, S> {
     entry: EntryPoint,
     length: usize,
     memory: Requirement,
     patches: Patches,
-    faults: FaultState,
+    faults: FaultState<B>,
     policy: FaultPolicy,
     fastmem: Option<Range<usize>>,
     arena: Rc<CodeArena>,
     _state: PhantomData<fn(&mut S)>,
 }
 
-impl<S> Block<S> {
+impl<B: Backend, S> Block<B, S> {
     pub fn code(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.entry as *const u8, self.length) }
     }
 
+    /// Handles a fault raised by a fastmem access in this block.
+    ///
+    /// Call it from the fault handler with the faulting instruction and data addresses and apply
+    /// the returned [`FaultResult`] to the faulting thread. Returns [`FaultResult::NotOurs`] if the
+    /// instruction is not in this block.
     pub fn handle_fault(
         &self,
         instruction_address: *const u8,
@@ -284,6 +369,15 @@ impl<S> Block<S> {
             .handle_site(&self.patches, entry, offset, &self.arena, self.policy)
     }
 
+    /// Runs the block on `state`.
+    ///
+    /// `memory` is only read if the block accesses guest memory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the block accesses guest memory and `memory` does not match the access mode of the
+    /// config, or if a `Direct` or `Fastmem` buffer is smaller than the address space plus the
+    /// widest access.
     #[inline]
     pub fn run(&self, state: &mut S, memory: DataMemory<'_>) {
         let memory_pointer = match (self.memory, &memory) {
@@ -309,24 +403,43 @@ impl<S> Block<S> {
     }
 }
 
-pub struct Compiler<S> {
+/// Compiles single GIR functions into [`Block`]s that run on a state of type `S`.
+pub struct Compiler<B: Backend, S> {
     guest: Guest,
     config: Config,
-    pipeline: Pipeline,
-    registers: Registers,
+    pipeline: Pipeline<B>,
+    registers: Registers<B>,
     arena: Rc<CodeArena>,
     trampolines: HashMap<(Trampoline, [usize; 3]), *const u8>,
     _state: PhantomData<fn(&mut S)>,
 }
 
-impl<S> Compiler<S> {
+impl<B: Backend, S> Compiler<B, S> {
+    /// Creates a compiler for `guest`.
+    ///
+    /// Fails if a slot lies outside `S`, a pinned slot is invalid, the guest address space is too
+    /// large for the access mode, or the code arena cannot be mapped.
     pub fn new(guest: &Guest, config: Config) -> Result<Self, JitError> {
+        unsafe { Self::with_state_size(guest, config, size_of::<S>()) }
+    }
+
+    /// Creates a compiler for a state type that is `state_size` bytes long.
+    ///
+    /// # Safety
+    ///
+    /// Blocks access the state through its slot offsets, so every state that
+    /// a block runs on must be at least `state_size` bytes long.
+    pub unsafe fn with_state_size(
+        guest: &Guest,
+        config: Config,
+        state_size: usize,
+    ) -> Result<Self, JitError> {
         let slots = &guest.layout.slots;
 
         for slot in slots {
             let end = slot.offset as usize + slot.size as usize;
 
-            if end > size_of::<S>() {
+            if end > state_size {
                 return Err(JitError::Layout(slot.name));
             }
         }
@@ -344,21 +457,20 @@ impl<S> Compiler<S> {
         for id in config.pinned.iter() {
             let slot = slots
                 .get(id.index())
-                .ok_or(JitError::Pin("pinned slot is out of range"))?;
-            let register = *link::PINNED_REGISTERS
+                .ok_or(JitError::Pin(PinError::OutOfRange))?;
+            let register = *B::PINNED_REGISTERS
                 .get(fields.len())
-                .ok_or(JitError::Pin("too many pinned slots"))?;
+                .ok_or(JitError::Pin(PinError::TooMany))?;
 
             if !matches!(slot.ty, Type::I32 | Type::I64) || slot.is_narrow() {
-                return Err(JitError::Pin("pinned slot must be I32 or I64"));
+                return Err(JitError::Pin(PinError::Type));
             }
 
             if overlaps(slots, id.index()) {
-                return Err(JitError::Pin("pinned slot overlaps another slot"));
+                return Err(JitError::Pin(PinError::Overlap));
             }
 
-            let offset = i32::try_from(slot.offset)
-                .map_err(|_| JitError::Pin("pinned slot offset exceeds signed displacement"))?;
+            let offset = i32::try_from(slot.offset).map_err(|_| JitError::Pin(PinError::Offset))?;
             let slot = ContextSlot {
                 offset,
                 bits: slot.ty.bits(),
@@ -372,14 +484,16 @@ impl<S> Compiler<S> {
             config,
             pipeline: Pipeline {
                 optimizations: config.optimizations,
-                lowerer: Lowerer::new(
-                    CallingConvention::native(),
+                lowerer: B::lowerer(
+                    guest,
                     config.access,
                     config.memory_effects,
                     config.optimizations,
                     fields.clone(),
                 ),
-                ..Pipeline::default()
+                allocator: LocalAllocator::default(),
+                allocation: Allocation::default(),
+                access_size: 0,
             },
             registers: Registers::standalone(fields),
             arena: Rc::new(CodeArena::new(config.arena_capacity)?),
@@ -388,21 +502,27 @@ impl<S> Compiler<S> {
         })
     }
 
+    /// Compiles `function` into a block.
+    ///
+    /// `memory` is only read in `Fastmem` mode, where its callbacks handle the accesses that fault.
     pub fn compile(
         &mut self,
         function: &Function,
         memory: &DataMemory<'_>,
-    ) -> Result<Block<S>, JitError> {
+    ) -> Result<Block<B, S>, JitError> {
         self.pipeline.run(&self.guest, &self.registers, function)?;
 
-        let code = assemble_standalone(
+        let code = B::assemble(
             self.pipeline.machine(),
             &self.pipeline.allocation,
-            CallingConvention::native(),
             &self.registers,
+            None,
         )?;
         let length = code.bytes.len();
-        let (entry, trampolines) = self.allocate_block(code.bytes, &code.patch_sites, memory)?;
+        let arena = Rc::clone(&self.arena);
+        let (entry, trampolines) = arena
+            .batch(|| self.allocate_block(code.bytes, &code.patch_sites, memory))
+            .map_err(JitError::Arena)??;
 
         let fastmem = match (self.config.access, memory) {
             (MemoryAccess::Fastmem, DataMemory::Fastmem(fastmem)) => {
@@ -421,8 +541,6 @@ impl<S> Compiler<S> {
             policy: FaultPolicy {
                 threshold: self.config.fault_patch_threshold,
                 page_table: None,
-                scratch: None,
-                memory: self.registers.memory,
             },
             fastmem,
             arena: Rc::clone(&self.arena),
@@ -430,7 +548,8 @@ impl<S> Compiler<S> {
         })
     }
 
-    pub fn machine(&self) -> &MachineFunction<Instruction> {
+    /// The MIR of the most recently compiled function.
+    pub fn machine(&self) -> &MachineFunction<B::Instruction> {
         self.pipeline.machine()
     }
 
@@ -470,10 +589,10 @@ impl<S> Compiler<S> {
                 let address = match self.trampolines.entry((trampoline, identity)) {
                     Entry::Occupied(entry) => *entry.get(),
                     Entry::Vacant(entry) => {
-                        let code = trampoline.generate(
+                        let code = B::memory_trampoline(
+                            &trampoline,
                             memory.endian,
                             callbacks,
-                            self.registers.context,
                             &self.registers.fields,
                         )?;
                         *entry.insert(self.arena.allocate(&code)?)
@@ -496,25 +615,55 @@ impl<S> Compiler<S> {
         &mut self,
         function: &Function,
         key: u64,
-        registers: &Registers,
+        registers: &Registers<B>,
         environment: &mut LinkEnvironment<'_>,
         memory: &DataMemory<'_>,
     ) -> Result<LinkedBlock, JitError> {
         self.pipeline.run(&self.guest, registers, function)?;
 
-        let code = assemble_linked(
+        let code = B::assemble(
             self.pipeline.machine(),
             &self.pipeline.allocation,
-            CallingConvention::native(),
             registers,
-            environment,
+            Some(environment),
         )?;
         let length = code.bytes.len();
-        let (entry, trampolines) = self.allocate_block(code.bytes, &code.patch_sites, memory)?;
-        let links = &mut *environment.links;
-        let mut successors = Vec::with_capacity(code.edges.len());
+        let arena = Rc::clone(&self.arena);
 
-        for edge in code.edges {
+        // The new block and every link patch share one batch because none of
+        // them runs before this returns.
+        let (entry, trampolines, successors) = arena
+            .batch(|| {
+                let (entry, trampolines) =
+                    self.allocate_block(code.bytes, &code.patch_sites, memory)?;
+                let successors = self.link(entry, key, code.edges, environment)?;
+
+                Ok::<_, JitError>((entry, trampolines, successors))
+            })
+            .map_err(JitError::Patch)??;
+
+        Ok(LinkedBlock {
+            entry,
+            length,
+            required_memory: self.memory_requirement().length(),
+            patches: Patches::new(code.patch_sites, trampolines),
+            successors,
+        })
+    }
+
+    /// Points the edges of the block at `entry` to their resolved targets and
+    /// the edges into it to `entry`, returning its distinct successors.
+    fn link(
+        &self,
+        entry: *const u8,
+        key: u64,
+        edges: Vec<Relocation>,
+        environment: &mut LinkEnvironment<'_>,
+    ) -> Result<Vec<u64>, JitError> {
+        let links = &mut *environment.links;
+        let mut successors = Vec::with_capacity(edges.len());
+
+        for edge in edges {
             if !successors.contains(&edge.target) {
                 successors.push(edge.target);
             }
@@ -528,7 +677,7 @@ impl<S> Compiler<S> {
 
             if !resolved.is_null() {
                 patch
-                    .apply(&self.arena, resolved)
+                    .apply::<B>(&self.arena, resolved)
                     .map_err(JitError::Patch)?;
             }
 
@@ -538,18 +687,14 @@ impl<S> Compiler<S> {
         let target = links.entry(key).or_default();
 
         for &patch in &target.incoming {
-            patch.apply(&self.arena, entry).map_err(JitError::Patch)?;
+            patch
+                .apply::<B>(&self.arena, entry)
+                .map_err(JitError::Patch)?;
         }
 
         target.cell().entry.set(entry);
 
-        Ok(LinkedBlock {
-            entry,
-            length,
-            required_memory: self.memory_requirement().length(),
-            patches: Patches::new(code.patch_sites, trampolines),
-            successors,
-        })
+        Ok(successors)
     }
 }
 
@@ -565,13 +710,16 @@ fn overlaps(slots: &[SlotLayout], index: usize) -> bool {
     })
 }
 
-pub struct Jit<'a, F: Frontend> {
+/// Translates, compiles, caches and links guest blocks on demand and runs them.
+///
+/// `'a` is the lifetime of the guest memory buffer.
+pub struct Jit<'a, B: Backend, F: Frontend> {
     builder: BlockBuilder<F>,
-    compiler: Compiler<F::State>,
-    registers: Registers,
+    compiler: Compiler<B, F::State>,
+    registers: Registers<B>,
     lookup: HashMap<u64, LinkedBlock>,
     entries: BTreeMap<usize, u64>,
-    faults: FaultState,
+    faults: FaultState<B>,
     dependencies: HashMap<CodeDependency, Vec<u64>>,
     block_dependencies: HashMap<u64, Vec<CodeDependency>>,
     empty: NonNull<EntryCell>,
@@ -586,9 +734,31 @@ pub struct Jit<'a, F: Frontend> {
     poisoned: bool,
 }
 
-impl<'a, F: Frontend> Jit<'a, F> {
+impl<'a, B: Backend, F: Frontend> Jit<'a, B, F> {
+    /// Creates a JIT that translates guest code with `frontend` and runs it on `memory`.
+    ///
+    /// Fails like [`Compiler::new`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Config::max_block_instructions`] is zero.
     pub fn new(frontend: F, config: Config, memory: DataMemory<'a>) -> Result<Self, JitError> {
-        let compiler = Compiler::new(frontend.guest(), config)?;
+        unsafe { Self::with_state_size(frontend, config, memory, size_of::<F::State>()) }
+    }
+
+    /// Creates a JIT for a state type that is `state_size` bytes long.
+    ///
+    /// # Safety
+    ///
+    /// Blocks access the state through its slot offsets, so every state that
+    /// the JIT runs on must be at least `state_size` bytes long.
+    pub unsafe fn with_state_size(
+        frontend: F,
+        config: Config,
+        memory: DataMemory<'a>,
+        state_size: usize,
+    ) -> Result<Self, JitError> {
+        let compiler = unsafe { Compiler::with_state_size(frontend.guest(), config, state_size)? };
         let registers = Registers::linked(compiler.registers.fields.clone())?;
         let (enter, exit) = create_trampoline(&compiler.arena, &registers)?;
 
@@ -632,6 +802,11 @@ impl<'a, F: Frontend> Jit<'a, F> {
         self.builder.frontend()
     }
 
+    /// Handles a fault raised by a fastmem access in generated code.
+    ///
+    /// Call it from the fault handler of the thread that runs the JIT, with the faulting
+    /// instruction and data addresses, and apply the returned [`FaultResult`] to that thread.
+    /// Returns [`FaultResult::NotOurs`] if the instruction is not in the code arena.
     pub fn handle_fault(
         &self,
         instruction_address: *const u8,
@@ -687,8 +862,6 @@ impl<'a, F: Frontend> Jit<'a, F> {
         FaultPolicy {
             threshold: self.compiler.config.fault_patch_threshold,
             page_table,
-            scratch: self.registers.stub_scratch,
-            memory: self.registers.memory,
         }
     }
 
@@ -703,6 +876,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
             % DISPATCH_SLOTS]
     }
 
+    /// Runs from `at` until a block exits, compiling blocks from `code` as execution reaches them.
     pub fn run(
         &mut self,
         code: &dyn GuestMem,
@@ -720,6 +894,11 @@ impl<'a, F: Frontend> Jit<'a, F> {
         }
     }
 
+    /// Runs from `at` using only blocks that are already compiled.
+    ///
+    /// Returns `None` once a block exits, or the first location without a compiled block. When
+    /// execution stopped at that location it has also been written to `state` with the frontend.
+    /// Fails with [`JitError::Memory`] if the guest memory is too small for the cached blocks.
     pub fn run_cached(
         &mut self,
         at: F::Location,
@@ -760,6 +939,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
             status: link::CONTINUE,
             exit: self.exit,
             dispatch: self.dispatch.as_ptr().cast(),
+            ring: self.ring.as_ptr(),
         };
         let enter = self.enter;
         unsafe { enter(ptr::from_mut(state).cast(), memory, &mut context, entry) };
@@ -788,6 +968,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
 
             let mut environment = LinkEnvironment {
                 linking: self.compiler.config.linking,
+                key,
                 links: &mut self.links,
                 cells: &mut self.cells,
                 ring: self.ring.as_ptr(),
@@ -844,6 +1025,8 @@ impl<'a, F: Frontend> Jit<'a, F> {
         self.lookup.len()
     }
 
+    /// Compiles the block at `at` from `code` unless it is cached, and makes it reachable from the
+    /// dispatcher.
     pub fn precompile(
         &mut self,
         code: &dyn GuestMem,
@@ -862,6 +1045,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
         Some(unsafe { std::slice::from_raw_parts(block.entry, block.length) })
     }
 
+    /// Locations the cached block at `at` jumps to directly. Empty if `at` is not cached.
     pub fn successors(&self, at: F::Location) -> impl Iterator<Item = F::Location> + '_ {
         self.lookup
             .get(&at.key())
@@ -874,6 +1058,9 @@ impl<'a, F: Frontend> Jit<'a, F> {
         self.lookup.keys().map(|&key| F::Location::from_key(key))
     }
 
+    /// Compiles the block at `at` if needed and returns its GIR, MIR and machine code.
+    ///
+    /// The GIR and MIR come from translating `code` again, so they reflect its current contents.
     pub fn listing(&mut self, code: &dyn GuestMem, at: F::Location) -> Result<Listing, JitError> {
         self.precompile(code, at)?;
 
@@ -884,12 +1071,8 @@ impl<'a, F: Frontend> Jit<'a, F> {
             .ok_or(JitError::Translate(at.key()))?;
         let gir = block.function.display(&guest.host_functions).to_string();
 
-        let machine = self
-            .compiler
-            .pipeline
-            .lowerer
-            .lower(block.function, guest)?;
-        crate::passes::optimize(machine, self.compiler.config.optimizations);
+        let machine = B::lower(&mut self.compiler.pipeline.lowerer, block.function, guest)?;
+        B::optimize(machine, self.compiler.config.optimizations);
         let mir = machine.to_string();
 
         let code = self.code(at).unwrap_or_default().to_vec();
@@ -897,22 +1080,40 @@ impl<'a, F: Frontend> Jit<'a, F> {
         Ok(Listing { gir, mir, code })
     }
 
+    /// Removes the block at `at` from the cache and unlinks the blocks that jump to it.
+    ///
+    /// The next time execution reaches `at` the block is translated again. A failed unlink returns
+    /// [`JitError::Patch`] and leaves the cache unusable until [`Jit::clear`].
     pub fn invalidate(&mut self, at: F::Location) -> Result<Invalidation<F::Location>, JitError> {
         if self.poisoned {
             return Err(JitError::CacheUnavailable);
         }
 
+        let arena = Rc::clone(&self.compiler.arena);
+
+        arena
+            .batch(|| self.invalidate_batched(at))
+            .map_err(JitError::Patch)
+            .flatten()
+            .inspect_err(|error| {
+                if matches!(error, JitError::Patch(_)) {
+                    self.poisoned = true;
+                }
+            })
+    }
+
+    fn invalidate_batched(
+        &mut self,
+        at: F::Location,
+    ) -> Result<Invalidation<F::Location>, JitError> {
         let key = at.key();
         let mut outcome = Invalidation::default();
 
         if let Some(link) = self.links.get_mut(&key) {
             for &patch in &link.incoming {
                 patch
-                    .apply(&self.compiler.arena, patch.unresolved)
-                    .map_err(|error| {
-                        self.poisoned = true;
-                        JitError::Patch(error)
-                    })?;
+                    .apply::<B>(&self.compiler.arena, patch.unresolved)
+                    .map_err(JitError::Patch)?;
             }
 
             link.cell().entry.set(ptr::null());
@@ -946,6 +1147,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
         Ok(outcome)
     }
 
+    /// Invalidates every block that depends on `dependency`, like [`Jit::invalidate`].
     pub fn invalidate_dependency(
         &mut self,
         dependency: CodeDependency,
@@ -958,6 +1160,8 @@ impl<'a, F: Frontend> Jit<'a, F> {
         self.invalidate_keys(keys)
     }
 
+    /// Invalidates every block that depends on a dependency for which `keep` returns false, like
+    /// [`Jit::invalidate`].
     pub fn retain_dependencies(
         &mut self,
         mut keep: impl FnMut(CodeDependency) -> bool,
@@ -984,19 +1188,36 @@ impl<'a, F: Frontend> Jit<'a, F> {
             return Err(JitError::CacheUnavailable);
         }
 
-        let mut outcome = Invalidation::default();
+        let arena = Rc::clone(&self.compiler.arena);
 
-        for key in keys {
-            let removed = self.invalidate(F::Location::from_key(key))?;
-            outcome.locations.extend(removed.locations);
-            outcome
-                .released_dependencies
-                .extend(removed.released_dependencies);
-        }
+        // Nothing runs while blocks are invalidated, so their patches share
+        // one batch.
+        arena
+            .batch(|| {
+                let mut outcome = Invalidation::default();
 
-        Ok(outcome)
+                for key in keys {
+                    let removed = self.invalidate(F::Location::from_key(key))?;
+                    outcome.locations.extend(removed.locations);
+                    outcome
+                        .released_dependencies
+                        .extend(removed.released_dependencies);
+                }
+
+                Ok(outcome)
+            })
+            .map_err(JitError::Patch)
+            .flatten()
+            .inspect_err(|error| {
+                if matches!(error, JitError::Patch(_)) {
+                    self.poisoned = true;
+                }
+            })
     }
 
+    /// Removes every block and replaces the code arena with a new one.
+    ///
+    /// This also recovers from [`JitError::CacheUnavailable`]. Fault statistics are kept.
     pub fn clear(&mut self) -> Result<Invalidation<F::Location>, JitError> {
         let arena = Rc::new(CodeArena::new(self.compiler.config.arena_capacity)?);
         let (enter, exit) = create_trampoline(&arena, &self.registers)?;
@@ -1031,7 +1252,7 @@ impl<'a, F: Frontend> Jit<'a, F> {
     }
 }
 
-impl<F: Frontend> Drop for Jit<'_, F> {
+impl<B: Backend, F: Frontend> Drop for Jit<'_, B, F> {
     fn drop(&mut self) {
         self.links.clear();
         self.cells.clear();

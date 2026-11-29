@@ -1,13 +1,12 @@
-use std::collections::HashSet;
-
 use iced_x86::code_asm::*;
+use jit_backend::{AssemblyError, Operation, PatchKind, PinnedField, Trampoline};
 use jit_gir::Endian;
 use jit_mir::{PhysicalRegister, RegisterClass};
 use jit_rt::MemoryAccessCallbacks;
 
-use crate::emit::{GPR64, XMM};
-use crate::link;
-use crate::{AssemblyError, CallingConvention, PatchKind, PatchSite, PinnedField};
+use crate::emit::{Error, GPR64, XMM};
+use crate::instruction::CallingConvention;
+use crate::link::{self, CONTEXT};
 
 const SAVED_REGISTERS: [AsmRegister64; 10] = [rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, r15];
 const FLAGS_OFFSET: i32 = SAVED_REGISTERS.len() as i32 * 8;
@@ -17,92 +16,78 @@ enum Location {
     Stack(i32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Trampoline {
-    pub kind: PatchKind,
-    pub size: u32,
-    pub address_register: PhysicalRegister,
-}
+/// Generates the slow path that calls the memory callbacks for a fastmem site.
+pub(crate) fn generate(
+    trampoline: &Trampoline,
+    endian: Endian,
+    callbacks: &MemoryAccessCallbacks,
+    fields: &[PinnedField],
+) -> Result<Vec<u8>, Error> {
+    let (context, address, size, value, shadow) = match CallingConvention::NATIVE {
+        CallingConvention::Windows => (rcx, rdx, r8d, r9, 32),
+        CallingConvention::SystemV => (rdi, rsi, edx, rcx, 0),
+    };
+    let mut code = CodeAssembler::new(64)?;
 
-pub struct TrampolineInstance {
-    pub trampoline: Trampoline,
-    pub address: *const u8,
-}
-
-impl Trampoline {
-    pub fn generate(
-        &self,
-        endian: Endian,
-        callbacks: &MemoryAccessCallbacks,
-        guest_context: u8,
-        fields: &[PinnedField],
-    ) -> Result<Vec<u8>, AssemblyError> {
-        let (context, address, size, value, shadow) = match CallingConvention::native() {
-            CallingConvention::Windows => (rcx, rdx, r8d, r9, 32),
-            CallingConvention::SystemV => (rdi, rsi, edx, rcx, 0),
-        };
-        let mut code = CodeAssembler::new(64)?;
-
-        for field in fields {
-            link::store_field(&mut code, guest_context, field)?;
-        }
-
-        emit_trampoline_prologue(&mut code)?;
-
-        if shadow != 0 {
-            code.sub(rsp, shadow)?;
-        }
-
-        code.mov(context, callbacks.user_context as u64)?;
-        load_register(
-            &mut code,
-            address,
-            register_location(self.address_register)?,
-        )?;
-        code.mov(size, self.size)?;
-
-        match self.kind {
-            PatchKind::Store { source } => {
-                load_register(&mut code, rax, register_location(source)?)?;
-                convert_value_to_host_format(&mut code, self.size, endian)?;
-                code.mov(value, rax)?;
-                code.mov(r11, callbacks.write as usize as u64)?;
-                code.call(r11)?;
-            }
-            PatchKind::Load { .. } | PatchKind::Compare => {
-                code.mov(r11, callbacks.read as usize as u64)?;
-                code.call(r11)?;
-                convert_value_to_host_format(&mut code, self.size, endian)?;
-            }
-        }
-
-        match self.kind {
-            PatchKind::Load { destination } => {
-                store_register(&mut code, register_location(destination)?, rax)?;
-            }
-            PatchKind::Compare => {
-                code.push(qword_ptr(r15 + FLAGS_OFFSET))?;
-                code.popfq()?;
-                match self.size {
-                    1 => code.cmp(al, 0i32)?,
-                    2 => code.cmp(ax, 0i32)?,
-                    4 => code.cmp(eax, 0i32)?,
-                    8 => code.cmp(rax, 0i32)?,
-                    _ => return Err(AssemblyError("invalid memory access size".into())),
-                }
-                code.pushfq()?;
-                code.pop(qword_ptr(r15 + FLAGS_OFFSET))?;
-            }
-            PatchKind::Store { .. } => {}
-        }
-
-        emit_trampoline_epilogue(&mut code, guest_context, fields)?;
-
-        Ok(code.assemble(0)?)
+    for field in fields {
+        link::store_field(&mut code, CONTEXT, field)?;
     }
+
+    emit_trampoline_prologue(&mut code)?;
+
+    if shadow != 0 {
+        code.sub(rsp, shadow)?;
+    }
+
+    code.mov(context, callbacks.user_context as u64)?;
+    load_register(
+        &mut code,
+        address,
+        register_location(trampoline.address_register)?,
+    )?;
+    code.mov(size, trampoline.size)?;
+
+    match trampoline.kind {
+        PatchKind::Store { source } => {
+            load_register(&mut code, rax, register_location(source)?)?;
+            convert_value_to_host_format(&mut code, trampoline.size, endian)?;
+            code.mov(value, rax)?;
+            code.mov(r11, callbacks.write as usize as u64)?;
+            code.call(r11)?;
+        }
+        PatchKind::Load { .. } | PatchKind::Compare => {
+            code.mov(r11, callbacks.read as usize as u64)?;
+            code.call(r11)?;
+            convert_value_to_host_format(&mut code, trampoline.size, endian)?;
+        }
+    }
+
+    match trampoline.kind {
+        PatchKind::Load { destination } => {
+            store_register(&mut code, register_location(destination)?, rax)?;
+        }
+        PatchKind::Compare => {
+            code.push(qword_ptr(r15 + FLAGS_OFFSET))?;
+            code.popfq()?;
+            match trampoline.size {
+                1 => code.cmp(al, 0i32)?,
+                2 => code.cmp(ax, 0i32)?,
+                4 => code.cmp(eax, 0i32)?,
+                8 => code.cmp(rax, 0i32)?,
+                _ => return Err(Error(AssemblyError::InvalidSize(Operation::MemoryAccess))),
+            }
+            code.pushfq()?;
+            code.pop(qword_ptr(r15 + FLAGS_OFFSET))?;
+        }
+        PatchKind::Store { .. } => {}
+    }
+
+    emit_trampoline_epilogue(&mut code, CONTEXT, fields)?;
+
+    Ok(code.assemble(0)?)
 }
 
-fn emit_trampoline_prologue(code: &mut CodeAssembler) -> Result<(), AssemblyError> {
+fn emit_trampoline_prologue(code: &mut CodeAssembler) -> Result<(), Error> {
     code.pushfq()?;
     for register in SAVED_REGISTERS {
         save_register(code, register)?;
@@ -125,7 +110,7 @@ fn emit_trampoline_epilogue(
     code: &mut CodeAssembler,
     guest_context: u8,
     fields: &[PinnedField],
-) -> Result<(), AssemblyError> {
+) -> Result<(), Error> {
     for (index, register) in XMM.into_iter().enumerate() {
         let offset = -((index + 1) as i32 * 16);
         code.movdqu(register, xmmword_ptr(r15 + offset))?;
@@ -147,18 +132,15 @@ fn emit_trampoline_epilogue(
     Ok(())
 }
 
-fn save_register(code: &mut CodeAssembler, register: AsmRegister64) -> Result<(), AssemblyError> {
-    code.push(register).map_err(AssemblyError::from)
+fn save_register(code: &mut CodeAssembler, register: AsmRegister64) -> Result<(), Error> {
+    code.push(register).map_err(Error::from)
 }
 
-fn restore_register(
-    code: &mut CodeAssembler,
-    register: AsmRegister64,
-) -> Result<(), AssemblyError> {
-    code.pop(register).map_err(AssemblyError::from)
+fn restore_register(code: &mut CodeAssembler, register: AsmRegister64) -> Result<(), Error> {
+    code.pop(register).map_err(Error::from)
 }
 
-fn register_location(register: PhysicalRegister) -> Result<Location, AssemblyError> {
+fn register_location(register: PhysicalRegister) -> Result<Location, Error> {
     match (register.class(), GPR64.get(usize::from(register.number()))) {
         (RegisterClass::Integer, Some(&host)) if host != rsp => {
             match SAVED_REGISTERS.iter().position(|&saved| saved == host) {
@@ -168,7 +150,7 @@ fn register_location(register: PhysicalRegister) -> Result<Location, AssemblyErr
                 None => Ok(Location::Register(host)),
             }
         }
-        _ => Err(AssemblyError("unsupported trampoline register".into())),
+        _ => Err(Error(AssemblyError::TrampolineRegister)),
     }
 }
 
@@ -176,31 +158,31 @@ fn load_register(
     code: &mut CodeAssembler,
     destination: AsmRegister64,
     source: Location,
-) -> Result<(), AssemblyError> {
+) -> Result<(), Error> {
     match source {
         Location::Register(register) => code.mov(destination, register),
         Location::Stack(offset) => code.mov(destination, qword_ptr(r15 + offset)),
     }
-    .map_err(AssemblyError::from)
+    .map_err(Error::from)
 }
 
 fn store_register(
     code: &mut CodeAssembler,
     destination: Location,
     source: AsmRegister64,
-) -> Result<(), AssemblyError> {
+) -> Result<(), Error> {
     match destination {
         Location::Register(register) => code.mov(register, source),
         Location::Stack(offset) => code.mov(qword_ptr(r15 + offset), source),
     }
-    .map_err(AssemblyError::from)
+    .map_err(Error::from)
 }
 
 fn convert_value_to_host_format(
     code: &mut CodeAssembler,
     size: u32,
     endian: Endian,
-) -> Result<(), AssemblyError> {
+) -> Result<(), Error> {
     match size {
         1 => code.movzx(eax, al)?,
         2 => {
@@ -220,22 +202,8 @@ fn convert_value_to_host_format(
                 code.bswap(rax)?;
             }
         }
-        _ => return Err(AssemblyError("invalid memory access size".into())),
+        _ => return Err(Error(AssemblyError::InvalidSize(Operation::MemoryAccess))),
     }
 
     Ok(())
-}
-
-impl From<&PatchSite> for Trampoline {
-    fn from(site: &PatchSite) -> Self {
-        Self {
-            kind: site.kind,
-            size: site.size,
-            address_register: site.address_register,
-        }
-    }
-}
-
-pub fn collect_trampolines(sites: &[PatchSite]) -> HashSet<Trampoline> {
-    sites.iter().map(Trampoline::from).collect()
 }

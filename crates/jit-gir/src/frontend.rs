@@ -4,6 +4,7 @@ use std::hash::Hash;
 use crate::{FunctionBuilder, Guest};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
 pub struct CodeDependency(pub u64);
 
 pub trait GuestMem {

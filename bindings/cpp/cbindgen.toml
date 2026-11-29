@@ -1,0 +1,62 @@
+language = "C++"
+namespaces = ["jitastic", "ffi"]
+pragma_once = true
+usize_is_size_t = true
+no_includes = true
+sys_includes = ["cstddef", "cstdint", "initializer_list", "span"]
+documentation = false
+
+[parse]
+parse_deps = true
+
+[export]
+exclude = ["OpaqueState"]
+
+[export.rename]
+"CGuest" = "Guest"
+"CCompiler" = "Compiler"
+"CBlock" = "Block"
+"CEngine" = "Engine"
+"FunctionBuilder" = "Builder"
+"RawFrontend" = "Frontend"
+"RawInstruction" = "Instruction"
+"RawCodeSource" = "CodeSource"
+"RawDataMemory" = "DataMemory"
+"RawCallbacks" = "Callbacks"
+"RawListing" = "Listing"
+"Redirect_Body" = "FaultRedirect"
+"Decode" = "DecodeFn"
+"Next" = "NextFn"
+"EndsBlock" = "EndsBlockFn"
+"Translate" = "TranslateFn"
+"FinishBlock" = "FinishBlockFn"
+
+[export.body]
+"Value" = """
+  static Value none() noexcept;
+  bool is_none() const noexcept;
+"""
+"SlotSet" = """
+  static SlotSet empty() noexcept;
+  static SlotSet all() noexcept;
+  static SlotSet of(std::initializer_list<Slot> slots) noexcept;
+  void insert(Slot slot) noexcept;
+"""
+"Effects" = """
+  static Effects none() noexcept;
+  static Effects all() noexcept;
+"""
+"Optimizations" = """
+  static Optimizations defaults() noexcept;
+  static Optimizations none() noexcept;
+"""
+"Config" = """
+  static Config defaults() noexcept;
+"""
+"RawDataMemory" = """
+  static DataMemory direct(std::span<uint8_t> memory) noexcept;
+  static DataMemory from_callbacks(Callbacks callbacks) noexcept;
+"""
+"RawCodeSource" = """
+  static CodeSource from_bytes(std::span<const uint8_t> bytes, uint64_t base = 0) noexcept;
+"""

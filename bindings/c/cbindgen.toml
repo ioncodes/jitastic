@@ -1,0 +1,59 @@
+language = "C"
+include_guard = "JITASTIC_H"
+cpp_compat = true
+usize_is_size_t = true
+style = "both"
+sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
+no_includes = true
+documentation = false
+
+[parse]
+parse_deps = true
+
+[enum]
+rename_variants = "QualifiedScreamingSnakeCase"
+
+[export]
+exclude = ["OpaqueState"]
+
+[export.rename]
+"Status" = "jit_status"
+"Type" = "jit_type"
+"Opcode" = "jit_opcode"
+"Condition" = "jit_condition"
+"FloatCondition" = "jit_float_condition"
+"FlagCondition" = "jit_flag_condition"
+"Endian" = "jit_endian"
+"MemoryAccess" = "jit_memory_access"
+"Value" = "jit_value"
+"ValuePair" = "jit_value_pair"
+"InstructionId" = "jit_instruction_id"
+"Slot" = "jit_slot"
+"SlotSet" = "jit_slot_set"
+"HostFunctionId" = "jit_host_function"
+"Effects" = "jit_effects"
+"Optimizations" = "jit_optimizations"
+"Config" = "jit_config"
+"CodeDependency" = "jit_code_dependency"
+"RawCallbacks" = "jit_callbacks"
+"RawDataMemory" = "jit_data_memory"
+"RawCodeSource" = "jit_code_source"
+"RawInstruction" = "jit_instruction"
+"RawFrontend" = "jit_frontend"
+"RawListing" = "jit_listing"
+"FaultResult" = "jit_fault_result"
+"FaultStatistics" = "jit_fault_statistics"
+"FunctionBuilder" = "jit_builder"
+"CGuest" = "jit_guest"
+"CCompiler" = "jit_compiler"
+"CBlock" = "jit_block"
+"CEngine" = "jit_engine"
+"Code" = "jit_code"
+"Dependencies" = "jit_dependencies"
+"Decode" = "jit_decode_fn"
+"Next" = "jit_next_fn"
+"EndsBlock" = "jit_ends_block_fn"
+"Translate" = "jit_translate_fn"
+"FinishBlock" = "jit_finish_block_fn"
+"Redirect_Body" = "jit_fault_redirect"
+"HostFn" = "jit_host_fn"

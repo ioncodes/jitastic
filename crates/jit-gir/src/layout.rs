@@ -3,6 +3,7 @@ use std::fmt;
 use crate::Type;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct Slot(pub u16);
 
 impl Slot {
@@ -118,6 +119,7 @@ impl GuestLayoutBuilder {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Default)]
+#[repr(C)]
 pub struct SlotSet([u64; 4]);
 
 impl SlotSet {

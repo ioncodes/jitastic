@@ -1,24 +1,28 @@
 use std::fmt;
 
+use jit_backend::passes::FlagInstruction;
+use jit_backend::{
+    BinaryOperation, CarryOperation, Comparison, FlagValue, PinnedField, Predicate, Source,
+    StateStore,
+};
 use jit_gir::{Condition, FlagCondition};
 use jit_mir::{MachineInstruction, Operand, PhysicalRegister, RegisterSet, VirtualRegister};
 
+/// The host calling convention, fixed per target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CallingConvention {
+pub(crate) enum CallingConvention {
     Windows,
     SystemV,
 }
 
 impl CallingConvention {
-    pub const fn native() -> Self {
-        if cfg!(windows) {
-            Self::Windows
-        } else {
-            Self::SystemV
-        }
-    }
+    pub(crate) const NATIVE: Self = if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::SystemV
+    };
 
-    pub fn argument_register(self, index: usize) -> Option<PhysicalRegister> {
+    fn argument_register(self, index: usize) -> Option<PhysicalRegister> {
         let registers: &[u8] = match self {
             Self::Windows => &[1, 2, 8, 9],
             Self::SystemV => &[7, 6, 2, 1, 8, 9],
@@ -27,7 +31,7 @@ impl CallingConvention {
         Some(PhysicalRegister::integer(number))
     }
 
-    pub fn clobbers(self) -> RegisterSet {
+    fn clobbers(self) -> RegisterSet {
         let (integers, floats): (&[u8], u8) = match self {
             Self::Windows => (&[0, 1, 2, 8, 9, 10, 11], 6),
             Self::SystemV => (&[0, 1, 2, 6, 7, 8, 9, 10, 11], 16),
@@ -47,221 +51,14 @@ impl CallingConvention {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum BinaryOperation {
-    Add,
-    Subtract,
-    And,
-    Or,
-    Xor,
-    Multiply,
-    ShiftLeft,
-    ShiftRightLogical,
-    ShiftRightArithmetic,
-    RotateRight,
+/// Returns the native ABI register that carries argument `index`.
+pub(crate) fn argument_register(index: usize) -> Option<PhysicalRegister> {
+    CallingConvention::NATIVE.argument_register(index)
 }
 
-impl BinaryOperation {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Subtract => "sub",
-            Self::And => "and",
-            Self::Or => "or",
-            Self::Xor => "xor",
-            Self::Multiply => "imul",
-            Self::ShiftLeft => "shl",
-            Self::ShiftRightLogical => "lshr",
-            Self::ShiftRightArithmetic => "ashr",
-            Self::RotateRight => "rotr",
-        }
-    }
-
-    pub fn is_shift(self) -> bool {
-        matches!(
-            self,
-            Self::ShiftLeft
-                | Self::ShiftRightLogical
-                | Self::ShiftRightArithmetic
-                | Self::RotateRight
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum CarryOperation {
-    Add,
-    Subtract,
-}
-
-impl CarryOperation {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Add => "adc",
-            Self::Subtract => "sbc",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FlagValue {
-    Saved(VirtualRegister),
-    Native(VirtualRegister),
-}
-
-impl fmt::Display for FlagValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Saved(register) => register.fmt(f),
-            Self::Native(register) => write!(f, "flags({register})"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    Register(VirtualRegister),
-    Immediate(i32),
-}
-
-impl fmt::Display for Source {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Register(register) => write!(f, "{register}"),
-            Self::Immediate(immediate) => write!(f, "{immediate}"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Comparison {
-    pub condition: Condition,
-    pub bits: u32,
-    pub left: VirtualRegister,
-    pub right: Source,
-    pub reuse_flags: bool,
-}
-
-impl Comparison {
-    fn operands(&self, visit: &mut impl FnMut(Operand)) -> usize {
-        if self.reuse_flags {
-            return 0;
-        }
-
-        visit(Operand::Use(self.left));
-
-        match self.right {
-            Source::Register(register) => {
-                visit(Operand::Use(register));
-                2
-            }
-            Source::Immediate(_) => 1,
-        }
-    }
-}
-
-impl fmt::Display for Comparison {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            condition,
-            bits,
-            left,
-            right,
-            reuse_flags,
-        } = self;
-
-        let operation = if *reuse_flags { "reuse_cmp" } else { "cmp" };
-        write!(f, "{operation}{bits}.{condition} {left}, {right}")
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Predicate {
-    Compare(Comparison),
-    Flags {
-        value: FlagValue,
-        condition: FlagCondition,
-    },
-}
-
-impl Predicate {
-    fn operands(&self, visit: &mut impl FnMut(Operand)) -> usize {
-        match *self {
-            Self::Compare(comparison) => comparison.operands(visit),
-            Self::Flags {
-                value: FlagValue::Saved(register),
-                ..
-            } => {
-                visit(Operand::Use(register));
-                1
-            }
-            Self::Flags {
-                value: FlagValue::Native(_),
-                ..
-            } => 0,
-        }
-    }
-}
-
-impl fmt::Display for Predicate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Compare(comparison) => comparison.fmt(f),
-            Self::Flags { value, condition } => write!(f, "{value}.{condition}"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ContextSlot {
-    pub offset: i32,
-    pub bits: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PinnedField {
-    pub slot: ContextSlot,
-    pub register: PhysicalRegister,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StateField {
-    Context(ContextSlot),
-    Pinned(PinnedField),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StoreValue {
-    Register(VirtualRegister),
-    Constant(u64),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StateStore {
-    pub field: StateField,
-    pub value: StoreValue,
-}
-
-impl StateStore {
-    fn operands(&self, visit: &mut impl FnMut(Operand)) {
-        if let StoreValue::Register(register) = self.value {
-            visit(Operand::Anywhere(register));
-        }
-    }
-}
-
-impl fmt::Display for StateStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.field {
-            StateField::Context(slot) => write!(f, "[context + {}].{}", slot.offset, slot.bits)?,
-            StateField::Pinned(field) => f.write_str(register_name(field.register))?,
-        }
-
-        match self.value {
-            StoreValue::Register(register) => write!(f, " = {register}"),
-            StoreValue::Constant(value) => write!(f, " = 0x{value:x}"),
-        }
-    }
+/// Returns the registers that a native ABI call may clobber.
+pub(crate) fn caller_saved() -> RegisterSet {
+    CallingConvention::NATIVE.clobbers()
 }
 
 #[derive(Clone, Debug)]
@@ -383,13 +180,11 @@ pub enum Instruction {
         address: VirtualRegister,
         size: u32,
         bits: u32,
-        convention: CallingConvention,
     },
     StoreMemory {
         address: VirtualRegister,
         value: VirtualRegister,
         size: u32,
-        convention: CallingConvention,
     },
     LoadDirect {
         destination: VirtualRegister,
@@ -442,7 +237,6 @@ pub enum Instruction {
         arguments: Vec<VirtualRegister>,
         destination: Option<VirtualRegister>,
         return_bits: u32,
-        convention: CallingConvention,
     },
     CallIf {
         condition: Predicate,
@@ -451,7 +245,6 @@ pub enum Instruction {
         arguments: Vec<VirtualRegister>,
         destination: Option<VirtualRegister>,
         return_bits: u32,
-        convention: CallingConvention,
         stores: Vec<StateStore>,
         flushed: Vec<PinnedField>,
         reloaded: Vec<PinnedField>,
@@ -464,12 +257,14 @@ pub enum Instruction {
     JumpIf {
         condition: Predicate,
         target: u64,
+        stores: Vec<StateStore>,
     },
     JumpIfMemory {
         address: VirtualRegister,
         size: u32,
         condition: Condition,
         target: u64,
+        stores: Vec<StateStore>,
     },
     Jump {
         target: u64,
@@ -488,8 +283,8 @@ pub enum Instruction {
     },
 }
 
-impl Instruction {
-    pub(crate) fn flags_use(&self) -> Option<FlagValue> {
+impl FlagInstruction for Instruction {
+    fn flags_use(&self) -> Option<FlagValue> {
         match *self {
             Self::TestFlags { flags: value, .. }
             | Self::Select {
@@ -512,7 +307,7 @@ impl Instruction {
         }
     }
 
-    pub(crate) fn preserves_flags(&self) -> bool {
+    fn preserves_flags(&self) -> bool {
         matches!(
             self,
             Self::Constant { .. }
@@ -536,7 +331,11 @@ impl Instruction {
                 }
         )
     }
+
+    jit_backend::shared_flag_methods!();
 }
+
+jit_backend::impl_lower_instruction!(Instruction);
 
 impl MachineInstruction for Instruction {
     fn operands(&self, mut visit: impl FnMut(Operand)) {
@@ -714,31 +513,25 @@ impl MachineInstruction for Instruction {
             Self::LoadMemory {
                 destination,
                 address,
-                convention,
                 ..
             } => {
                 visit(Operand::FixedUse {
                     register: address,
-                    physical: convention.argument_register(1).unwrap(),
+                    physical: argument_register(1).unwrap(),
                 });
                 visit(Operand::FixedDefinition {
                     register: destination,
                     physical: PhysicalRegister::integer(0),
                 });
             }
-            Self::StoreMemory {
-                address,
-                value,
-                convention,
-                ..
-            } => {
+            Self::StoreMemory { address, value, .. } => {
                 visit(Operand::FixedUse {
                     register: address,
-                    physical: convention.argument_register(1).unwrap(),
+                    physical: argument_register(1).unwrap(),
                 });
                 visit(Operand::FixedUse {
                     register: value,
-                    physical: convention.argument_register(3).unwrap(),
+                    physical: argument_register(3).unwrap(),
                 });
             }
             Self::LoadDirect {
@@ -787,15 +580,12 @@ impl MachineInstruction for Instruction {
             Self::Call {
                 ref arguments,
                 destination,
-                convention,
                 ..
             } => {
                 for (index, &register) in arguments.iter().enumerate() {
                     visit(Operand::FixedUse {
                         register,
-                        physical: convention
-                            .argument_register(index)
-                            .expect("too many register arguments"),
+                        physical: argument_register(index).expect("too many register arguments"),
                     });
                 }
 
@@ -837,10 +627,28 @@ impl MachineInstruction for Instruction {
                     store.operands(&mut visit);
                 }
             }
-            Self::JumpIf { condition, .. } => {
+            Self::JumpIf {
+                condition,
+                ref stores,
+                ..
+            } => {
                 condition.operands(&mut visit);
+
+                for store in stores {
+                    store.operands(&mut visit);
+                }
             }
-            Self::JumpIfMemory { address, .. } => visit(Operand::Use(address)),
+            Self::JumpIfMemory {
+                address,
+                ref stores,
+                ..
+            } => {
+                visit(Operand::Use(address));
+
+                for store in stores {
+                    store.operands(&mut visit);
+                }
+            }
             Self::JumpIndirect { target, .. } | Self::JumpReturn { target, .. } => {
                 visit(Operand::Use(target))
             }
@@ -851,9 +659,9 @@ impl MachineInstruction for Instruction {
 
     fn clobbers(&self) -> RegisterSet {
         match self {
-            Self::Call { convention, .. }
-            | Self::LoadMemory { convention, .. }
-            | Self::StoreMemory { convention, .. } => convention.clobbers(),
+            Self::Call { .. } | Self::LoadMemory { .. } | Self::StoreMemory { .. } => {
+                caller_saved()
+            }
             Self::Divide { .. } => [PhysicalRegister::integer(2)].into_iter().collect(),
             _ => RegisterSet::empty(),
         }
@@ -867,7 +675,7 @@ const REGISTER_NAMES: [&str; 16] = [
 
 fn write_stores(f: &mut fmt::Formatter<'_>, stores: &[StateStore]) -> fmt::Result {
     for store in stores {
-        write!(f, ", {store}")?;
+        write!(f, ", {}", store.display(register_name))?;
     }
 
     Ok(())
@@ -1040,22 +848,20 @@ impl fmt::Display for Instruction {
                 address,
                 size,
                 bits,
-                convention,
             } => write!(
                 f,
                 "{destination}:rax = call @memory.load{bits}(address {address}:{}, size {size})",
-                register_name(convention.argument_register(1).unwrap())
+                register_name(argument_register(1).unwrap())
             ),
             Self::StoreMemory {
                 address,
                 value,
                 size,
-                convention,
             } => write!(
                 f,
                 "call @memory.store(address {address}:{}, size {size}, value {value}:{})",
-                register_name(convention.argument_register(1).unwrap()),
-                register_name(convention.argument_register(3).unwrap())
+                register_name(argument_register(1).unwrap()),
+                register_name(argument_register(3).unwrap())
             ),
             Self::LoadDirect {
                 destination,
@@ -1115,7 +921,6 @@ impl fmt::Display for Instruction {
                 name,
                 arguments,
                 destination,
-                convention,
                 ..
             } => {
                 if let Some(destination) = destination {
@@ -1129,7 +934,7 @@ impl fmt::Display for Instruction {
                         f.write_str(", ")?;
                     }
 
-                    match convention.argument_register(index) {
+                    match argument_register(index) {
                         Some(physical) => write!(f, "{argument}:{}", register_name(physical))?,
                         None => write!(f, "{argument}:<unsupported stack argument>")?,
                     }
@@ -1168,18 +973,26 @@ impl fmt::Display for Instruction {
             }
             Self::Return => write!(f, "ret"),
             Self::JumpIf {
-                condition, target, ..
-            } => write!(f, "jump_if {condition}, 0x{target:x}"),
+                condition,
+                target,
+                stores,
+            } => {
+                write!(f, "jump_if {condition}, 0x{target:x}")?;
+                write_stores(f, stores)
+            }
             Self::JumpIfMemory {
                 address,
                 size,
                 condition,
                 target,
-                ..
-            } => write!(
-                f,
-                "jump_if_memory.{size} [memory + {address}] {condition} 0, 0x{target:x}"
-            ),
+                stores,
+            } => {
+                write!(
+                    f,
+                    "jump_if_memory.{size} [memory + {address}] {condition} 0, 0x{target:x}"
+                )?;
+                write_stores(f, stores)
+            }
             Self::Jump { target, .. } => write!(f, "jump 0x{target:x}"),
             Self::JumpIndirect { target, bits } => write!(f, "jump_indirect{bits} {target}"),
             Self::JumpReturn { target, bits } => write!(f, "jump_return{bits} {target}"),

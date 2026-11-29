@@ -56,4 +56,10 @@ pub trait MachineInstruction: fmt::Debug {
     fn clobbers(&self) -> RegisterSet {
         RegisterSet::empty()
     }
+
+    /// Returns whether the emitter needs the registers live after this
+    /// instruction.
+    fn needs_live_registers(&self) -> bool {
+        false
+    }
 }

@@ -82,11 +82,21 @@ mod windows {
         })
     }
 
-    pub unsafe fn begin_write(_address: *mut u8, _size: usize) -> io::Result<()> {
+    pub const PROTECTS_PAGES: bool = false;
+
+    pub unsafe fn begin_writes() {}
+
+    pub unsafe fn end_writes() {}
+
+    pub unsafe fn unprotect(_address: *mut u8, _size: usize) -> io::Result<()> {
         Ok(())
     }
 
-    pub unsafe fn finish_write(address: *mut u8, size: usize) -> io::Result<()> {
+    pub unsafe fn protect(_address: *mut u8, _size: usize) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub unsafe fn flush(address: *mut u8, size: usize) -> io::Result<()> {
         if unsafe { FlushInstructionCache(GetCurrentProcess(), address.cast(), size) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -178,11 +188,58 @@ mod linux {
         })
     }
 
-    pub unsafe fn begin_write(_address: *mut u8, _size: usize) -> io::Result<()> {
+    pub const PROTECTS_PAGES: bool = false;
+
+    pub unsafe fn begin_writes() {}
+
+    pub unsafe fn end_writes() {}
+
+    pub unsafe fn unprotect(_address: *mut u8, _size: usize) -> io::Result<()> {
         Ok(())
     }
 
-    pub unsafe fn finish_write(_address: *mut u8, _size: usize) -> io::Result<()> {
+    pub unsafe fn protect(_address: *mut u8, _size: usize) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    pub unsafe fn flush(_address: *mut u8, _size: usize) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Makes code written through the writable view visible to instruction fetch from the
+    /// executable view.
+    #[cfg(target_arch = "aarch64")]
+    pub unsafe fn flush(address: *mut u8, size: usize) -> io::Result<()> {
+        use std::arch::asm;
+
+        let start = address as usize;
+        let end = start + size;
+        let ctr: usize;
+
+        unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+
+        // The IDC bit means data cache cleaning is not required for coherence.
+        if ctr & (1 << 28) == 0 {
+            let line = 4 << ((ctr >> 16) & 15);
+            for line_address in (start & !(line - 1)..end).step_by(line) {
+                unsafe { asm!("dc cvau, {}", in(reg) line_address, options(nostack)) };
+            }
+        }
+
+        unsafe { asm!("dsb ish", options(nostack)) };
+
+        // The DIC bit means instruction cache invalidation is not required for coherence.
+        if ctr & (1 << 29) == 0 {
+            let line = 4 << (ctr & 15);
+            for line_address in (start & !(line - 1)..end).step_by(line) {
+                unsafe { asm!("ic ivau, {}", in(reg) line_address, options(nostack)) };
+            }
+            unsafe { asm!("dsb ish", options(nostack)) };
+        }
+
+        unsafe { asm!("isb", options(nostack)) };
+
         Ok(())
     }
 
@@ -233,17 +290,28 @@ mod apple {
         })
     }
 
-    pub unsafe fn begin_write(_address: *mut u8, _size: usize) -> io::Result<()> {
-        unsafe { libc::pthread_jit_write_protect_np(0) };
+    pub const PROTECTS_PAGES: bool = false;
 
+    /// Makes `MAP_JIT` memory writable and not executable for this thread.
+    pub unsafe fn begin_writes() {
+        unsafe { libc::pthread_jit_write_protect_np(0) };
+    }
+
+    /// Makes `MAP_JIT` memory executable and not writable for this thread.
+    pub unsafe fn end_writes() {
+        unsafe { libc::pthread_jit_write_protect_np(1) };
+    }
+
+    pub unsafe fn unprotect(_address: *mut u8, _size: usize) -> io::Result<()> {
         Ok(())
     }
 
-    pub unsafe fn finish_write(address: *mut u8, size: usize) -> io::Result<()> {
-        unsafe {
-            libc::pthread_jit_write_protect_np(1);
-            sys_icache_invalidate(address.cast(), size);
-        }
+    pub unsafe fn protect(_address: *mut u8, _size: usize) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub unsafe fn flush(address: *mut u8, size: usize) -> io::Result<()> {
+        unsafe { sys_icache_invalidate(address.cast(), size) };
 
         Ok(())
     }
@@ -295,7 +363,13 @@ mod unix {
         })
     }
 
-    pub unsafe fn begin_write(address: *mut u8, size: usize) -> io::Result<()> {
+    pub const PROTECTS_PAGES: bool = true;
+
+    pub unsafe fn begin_writes() {}
+
+    pub unsafe fn end_writes() {}
+
+    pub unsafe fn unprotect(address: *mut u8, size: usize) -> io::Result<()> {
         let protection = libc::PROT_READ | libc::PROT_WRITE;
 
         if unsafe { libc::mprotect(address.cast(), size, protection) } != 0 {
@@ -305,13 +379,17 @@ mod unix {
         Ok(())
     }
 
-    pub unsafe fn finish_write(address: *mut u8, size: usize) -> io::Result<()> {
+    pub unsafe fn protect(address: *mut u8, size: usize) -> io::Result<()> {
         let protection = libc::PROT_READ | libc::PROT_EXEC;
 
         if unsafe { libc::mprotect(address.cast(), size, protection) } != 0 {
             return Err(io::Error::last_os_error());
         }
 
+        Ok(())
+    }
+
+    pub unsafe fn flush(_address: *mut u8, _size: usize) -> io::Result<()> {
         Ok(())
     }
 

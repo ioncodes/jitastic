@@ -1,31 +1,19 @@
 use jit_gir::Condition;
-use jit_mir::{MachineFunction, MachineInstruction, VirtualRegister};
+use jit_mir::{MachineFunction, VirtualRegister};
 
-use crate::{FlagValue, Instruction, Predicate, Source};
+use super::FlagInstruction;
+use crate::{FlagValue, Source};
 
-pub(super) fn run(function: &mut MachineFunction<Instruction>) {
+pub fn run<I: FlagInstruction>(function: &mut MachineFunction<I>) {
     let mut order = Vec::new();
 
     for consumer in 0..function.instructions.len() {
-        let source = match function.instructions[consumer] {
-            Instruction::TestFlags {
-                flags: FlagValue::Saved(register),
-                ..
-            } => register,
-            Instruction::Compare { comparison, .. }
-            | Instruction::Select {
-                condition: Predicate::Compare(comparison),
-                ..
-            }
-            | Instruction::JumpIf {
-                condition: Predicate::Compare(comparison),
-                ..
-            }
-            | Instruction::ReturnIf {
-                condition: Predicate::Compare(comparison),
-                ..
-            } if comparison.right == Source::Immediate(0)
-                && matches!(comparison.condition, Condition::Eq | Condition::Ne) =>
+        let instruction = &function.instructions[consumer];
+        let source = match (instruction.tested_flags(), instruction.comparison()) {
+            (Some(FlagValue::Saved(register)), _) => register,
+            (_, Some(comparison))
+                if comparison.right == Source::Immediate(0)
+                    && matches!(comparison.condition, Condition::Eq | Condition::Ne) =>
             {
                 comparison.left
             }
@@ -36,11 +24,7 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
             continue;
         };
 
-        if let Instruction::TestFlags {
-            flags: FlagValue::Saved(register),
-            ..
-        } = function.instructions[producer]
-        {
+        if let Some(FlagValue::Saved(register)) = function.instructions[producer].tested_flags() {
             sink(function, producer, register, &mut order);
         }
     }
@@ -58,8 +42,8 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
     }
 }
 
-fn sink(
-    function: &mut MachineFunction<Instruction>,
+fn sink<I: FlagInstruction>(
+    function: &mut MachineFunction<I>,
     consumer: usize,
     source: VirtualRegister,
     order: &mut Vec<usize>,
@@ -77,7 +61,7 @@ fn sink(
                 break 'search index;
             }
 
-            if !movable(instruction) {
+            if !instruction.is_movable() {
                 return None;
             }
         }
@@ -86,17 +70,10 @@ fn sink(
     };
 
     let instruction = &function.instructions[producer];
+    let produces_flags = instruction.arithmetic_flags().is_some()
+        || matches!(instruction.tested_flags(), Some(FlagValue::Saved(_)));
 
-    if !matches!(
-        instruction,
-        Instruction::Binary { .. }
-            | Instruction::Carry { .. }
-            | Instruction::TestFlags {
-                flags: FlagValue::Saved(_),
-                ..
-            }
-    ) || !movable(instruction)
-    {
+    if !produces_flags || !instruction.is_movable() {
         return None;
     }
 
@@ -141,33 +118,4 @@ fn sink(
     order[producer..consumer].rotate_left(1);
 
     Some(consumer - 1)
-}
-
-fn movable(instruction: &Instruction) -> bool {
-    matches!(
-        instruction,
-        Instruction::Constant { .. }
-            | Instruction::LoadContext { .. }
-            | Instruction::ContextAddress { .. }
-            | Instruction::Binary {
-                output_flags: None | Some(FlagValue::Saved(_)),
-                ..
-            }
-            | Instruction::Carry {
-                output_flags: None | Some(FlagValue::Saved(_)),
-                ..
-            }
-            | Instruction::Compare { .. }
-            | Instruction::TestFlags {
-                flags: FlagValue::Saved(_),
-                ..
-            }
-            | Instruction::Select {
-                condition: Predicate::Compare(_),
-                ..
-            }
-            | Instruction::ByteSwap { .. }
-            | Instruction::ZeroExtend { .. }
-            | Instruction::SignExtend { .. }
-    )
 }

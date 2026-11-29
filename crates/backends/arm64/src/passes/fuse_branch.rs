@@ -1,21 +1,15 @@
 use std::collections::BTreeMap;
 
-use jit_gir::{Condition, FlagCondition};
-use jit_mir::{MachineFunction, MachineInstruction};
+use jit_backend::passes::FlagInstruction;
+use jit_gir::Condition;
+use jit_mir::MachineFunction;
 
 use crate::{Comparison, Instruction, Predicate, Source};
 
-pub(super) fn run(function: &mut MachineFunction<Instruction>) {
-    let mut uses = vec![0u32; function.registers.len()];
-
-    for instruction in &function.instructions {
-        instruction.operands(|operand| {
-            if operand.is_use() {
-                uses[operand.register().index()] += 1;
-            }
-        });
-    }
-
+/// Folds flag tests into the branches and selects that consume them.
+///
+/// `uses` holds the use counts that flag forwarding left behind.
+pub(super) fn run(function: &mut MachineFunction<Instruction>, uses: &mut [u32]) {
     let mut removed = Vec::new();
 
     for index in 0..function.instructions.len() {
@@ -102,7 +96,7 @@ fn find_flags_test(
             && destination == comparison.left
         {
             let condition = if comparison.condition == Condition::Eq {
-                invert(condition)
+                condition.inverted()
             } else {
                 condition
             };
@@ -122,21 +116,4 @@ fn find_flags_test(
     }
 
     None
-}
-
-fn invert(condition: FlagCondition) -> FlagCondition {
-    match condition {
-        FlagCondition::Zero => FlagCondition::NotZero,
-        FlagCondition::NotZero => FlagCondition::Zero,
-        FlagCondition::Carry => FlagCondition::NotCarry,
-        FlagCondition::NotCarry => FlagCondition::Carry,
-        FlagCondition::Negative => FlagCondition::NotNegative,
-        FlagCondition::NotNegative => FlagCondition::Negative,
-        FlagCondition::Overflow => FlagCondition::NotOverflow,
-        FlagCondition::NotOverflow => FlagCondition::Overflow,
-        FlagCondition::Less => FlagCondition::GreaterEqual,
-        FlagCondition::GreaterEqual => FlagCondition::Less,
-        FlagCondition::LessEqual => FlagCondition::Greater,
-        FlagCondition::Greater => FlagCondition::LessEqual,
-    }
 }

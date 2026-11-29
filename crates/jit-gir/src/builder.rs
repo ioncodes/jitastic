@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use crate::ir::sign_extend;
 use crate::{
     Call, Condition, FlagCondition, Function, Guest, GuestLayout, GuestMemory, HostFunctionId,
-    HostFunctions, InstructionId, Location, Opcode, Optimizations, Simplified, Slot, SlotSet, Type,
-    Value,
+    HostFunctions, Instruction, InstructionId, Location, Opcode, Optimizations, Simplified, Slot,
+    SlotSet, Type, Value,
 };
 
 const FITS_DEPTH: u32 = 4;
@@ -249,16 +249,12 @@ impl FunctionBuilder {
         self.flush_memory();
 
         let kept = if jumping {
-            self.kept_on_jump()
+            self.assumed.union(self.transient)
         } else {
             SlotSet::empty()
         };
 
         self.write_slots(self.dirty.difference(kept));
-    }
-
-    fn kept_on_jump(&self) -> SlotSet {
-        self.assumed.union(self.transient)
     }
 
     fn write_slots(&mut self, written: SlotSet) {
@@ -559,7 +555,7 @@ impl FunctionBuilder {
                     }
                 }
 
-                if (right | self.known_zero(a, ty)) & mask == mask {
+                if (right | self.known_zero(&left, ty)) & mask == mask {
                     return Some(a);
                 }
 
@@ -601,23 +597,25 @@ impl FunctionBuilder {
         }
     }
 
-    fn known_zero(&self, value: Value, ty: Type) -> u64 {
-        let instruction = self.function.instruction(value);
-        let bits = ty.bits();
-        let mask = ty.mask();
-        let amount = |builder: &Self| {
-            builder
-                .const_value(instruction.args[1])
-                .map(|amount| (amount % u64::from(bits)) as u32)
+    fn known_zero(&self, instruction: &Instruction, ty: Type) -> u64 {
+        if !matches!(
+            instruction.opcode,
+            Opcode::Shl | Opcode::Lshr | Opcode::Band
+        ) {
+            return 0;
+        }
+
+        let Some(constant) = self.const_value(instruction.args[1]) else {
+            return 0;
         };
 
+        let mask = ty.mask();
+        let amount = (constant % u64::from(ty.bits())) as u32;
+
         match instruction.opcode {
-            Opcode::Shl => amount(self).map_or(0, |amount| (1u64 << amount) - 1),
-            Opcode::Lshr => amount(self).map_or(0, |amount| mask & !(mask >> amount)),
-            Opcode::Band => self
-                .const_value(instruction.args[1])
-                .map_or(0, |constant| !constant & mask),
-            _ => 0,
+            Opcode::Shl => (1u64 << amount) - 1,
+            Opcode::Lshr => mask & !(mask >> amount),
+            _ => !constant & mask,
         }
     }
 
@@ -1123,12 +1121,11 @@ impl FunctionBuilder {
             return;
         }
 
-        if self.optimizations.conditional_jump_stores {
-            self.flush_memory();
-            self.write_slots_if(condition, self.dirty.difference(self.kept_on_jump()));
-        } else {
-            self.write_back(true);
-        }
+        // Dirty slots are only written on the taken path, the fallthrough
+        // keeps them dirty for later instructions.
+        self.flush_memory();
+        let kept = self.assumed.union(self.transient);
+        self.write_slots_if(condition, self.dirty.difference(kept));
 
         let index = self.function.push_target(target.key());
         self.emit(

@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::{
     Condition, FlagCondition, FloatCondition, Function, Guest, GuestLayout, Instruction, Opcode,
-    SlotSet, Type,
+    SlotSet, Type, Value,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +105,7 @@ fn check_instruction(
 
             *deferred = Some(instruction.args[1]);
         }
-        Opcode::CallIf | Opcode::ExitIf => {
+        Opcode::CallIf | Opcode::ExitIf | Opcode::JumpIf => {
             if deferred.is_some_and(|condition| condition != instruction.args[0]) {
                 bail!("set_state_if condition differs from {opcode}");
             }
@@ -113,7 +113,7 @@ fn check_instruction(
             *deferred = None;
         }
         _ if deferred.is_some() && !opcode.is_pure() => {
-            bail!("set_state_if must directly precede a conditional call or exit");
+            bail!("set_state_if must directly precede a conditional call, exit or jump");
         }
         _ => {}
     }
