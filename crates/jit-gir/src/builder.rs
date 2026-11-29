@@ -1,6 +1,6 @@
 mod predicates;
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::ir::sign_extend;
 use crate::{
@@ -32,11 +32,11 @@ pub struct FunctionBuilder {
     cached: Option<CachedAccess>,
     assumed: SlotSet,
     transient: SlotSet,
-    expressions: HashMap<(Opcode, Type, [Value; 3], u32), Value>,
-    bit_predicates: HashMap<(Value, u32), Option<Value>>,
-    flag_predicates: HashMap<Value, (Value, FlagCondition)>,
-    insertions: HashMap<Value, (Value, Vec<(u64, Value)>)>,
-    consts: HashMap<(Type, u64), Value>,
+    expressions: FxHashMap<(Opcode, Type, [Value; 3], u32), Value>,
+    bit_predicates: FxHashMap<(Value, u32), Option<Value>>,
+    flag_predicates: FxHashMap<Value, (Value, FlagCondition)>,
+    insertions: FxHashMap<Value, (Value, Vec<(u64, Value)>)>,
+    consts: FxHashMap<(Type, u64), Value>,
 }
 
 impl FunctionBuilder {
@@ -60,11 +60,11 @@ impl FunctionBuilder {
             cached: None,
             assumed: SlotSet::empty(),
             transient: SlotSet::empty(),
-            expressions: HashMap::new(),
-            bit_predicates: HashMap::new(),
-            flag_predicates: HashMap::new(),
-            insertions: HashMap::new(),
-            consts: HashMap::new(),
+            expressions: FxHashMap::default(),
+            bit_predicates: FxHashMap::default(),
+            flag_predicates: FxHashMap::default(),
+            insertions: FxHashMap::default(),
+            consts: FxHashMap::default(),
         }
     }
 
@@ -141,14 +141,8 @@ impl FunctionBuilder {
 
         let value = value & ty.mask();
 
-        if let Some(&constant) = self.consts.get(&(ty, value)) {
-            return constant;
-        }
-
-        let constant = self.function.push_const(ty, value);
-        self.consts.insert((ty, value), constant);
-
-        constant
+        let entry = self.consts.entry((ty, value));
+        *entry.or_insert_with(|| self.function.push_const(ty, value))
     }
 
     pub fn bconst(&mut self, value: bool) -> Value {

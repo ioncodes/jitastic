@@ -2,45 +2,43 @@
 
 <p align="center"><em>im going to take a massive jit</em></p>
 
-jitastic is a JIT compiler toolkit for emulators. You describe your guest's registers and memory along with the host functions it may call, translate its instructions into a small SSA IR called GIR and let jitastic optimize that IR and lower it to x86-64, AArch64 or WebAssembly. It can compile a single function for you or run a whole guest program by decoding, compiling, caching and linking blocks as execution reaches them.
+jitastic is a JIT compiler toolkit for emulators. You describe your guest's state, memory and host functions, translate its instructions into a small SSA IR called GIR, and let jitastic optimize and lower it to native machine code or WebAssembly.
 
-jitastic is written in Rust and ships with C and C++ bindings. It runs on x86-64 and AArch64 hosts under Windows, Linux and macOS as well as on `wasm32-unknown-unknown` in the browser.
+Written in Rust with C and C++ bindings, it runs on x86-64 and AArch64 (Windows, Linux and macOS) as well as `wasm32-unknown-unknown` in the browser.
 
 ## What makes jitastic different?
 
-jitastic is highly opinionated in the sense that it tries to keep compilation time as minimal as possible while still providing the ergonomics of a "proper" SSA IR based JIT. Optimizations are opt-in if they come with any type of non-noise performance loss. As such, jitastic's generated code may not be as fast as Cranelift and LLVM.
+jitastic prioritizes fast compilation while still providing the ergonomics of a proper SSA IR. Any optimization pass with a measurable compile-time cost is opt-in, so jitastic's generated code may not be as fast as code from Cranelift or LLVM.
 
 ## How it fits together
 
-The same few concepts appear in every API, whichever language you use.
-
 - **Guest state** is a plain struct you own, such as your CPU's registers. Each field you care about is registered as a **slot** with a name, a type and its byte offset so that generated code can read and write it in place.
-- **Host functions** are ordinary functions that generated code can call with a pointer to the guest state as their first argument. When you register one you also declare its **effects**, meaning which slots it reads or writes and whether it may leave the block. The optimizer uses them to decide which values to write back before the call and which to reload after it.
+- **Host functions** are ordinary functions that generated code can call with the guest state as their first argument. When you register one, you also declare its **effects**, meaning which slots it reads or writes and whether it may leave the block. The optimizer uses these effects to decide which values to write back before the call and which to reload after it.
 - **Guest memory** is optional. If your guest has an address space, you give jitastic its endianness and address width and choose how loads and stores reach it:
   - `Callbacks` routes every access through your read and write functions.
   - `Direct` accesses a host buffer at `base + address`.
-  - `Fastmem` works like `Direct` but redirects accesses that fault, for example on a guard page or an MMIO hole, to your callbacks and patches the faulting code. You install the signal or exception handler yourself and forward faults to jitastic.
-- **The builder** emits GIR, which covers constants, arithmetic, comparisons, loads and stores, state reads and writes, host calls, branches and exits.
+  - `Fastmem` works like `Direct` but redirects accesses that fault (for example, on a guard page or an MMIO hole) to your callbacks and patches the faulting code. You install the signal or exception handler yourself and forward faults to jitastic.
+- **The builder** emits GIR, which covers constants, arithmetic, comparisons, loads and stores, state reads and writes, host calls, branches, and exits.
 
-There are two ways to put these pieces together.
+Two APIs sit on top of these pieces:
 
-1. **Compiler and Block** let you build a single function, compile it and run it as often as you like. This suits small programs and is the easiest way to get started.
-2. **Jit and Frontend** are what you want for an emulator. You implement a frontend that decodes and translates your guest's instructions while the `Jit` engine compiles each block the first time execution reaches it, caches it, links it directly to its successors and keeps running until the guest exits.
+1. **Compiler and Block** compile a single function you can run repeatedly.
+2. **Jit and Frontend** run a whole guest program: your frontend decodes and translates instructions, while the engine compiles, caches and links blocks on demand until the guest exits.
 
 ## Using jitastic from Rust
 
 ### Adding the dependency
 
-The crates are not on crates.io yet, so depend on them through git or through a path if you vendor the repository. On native hosts the `jitastic` crate is all you need.
+The crates are not on crates.io yet, so depend on them via git or a local path. On native hosts the `jitastic` crate is all you need:
 
 ```toml
 [dependencies]
 jitastic = { git = "https://github.com/ioncodes/jitastic" }
 ```
 
-It picks the x86-64 or AArch64 backend for your target and re-exports its API at the crate root, so `jitastic::Compiler`, `jitastic::Jit` and the rest work the same on both. The IR and runtime crates are available as `jitastic::jit_gir` and `jitastic::jit_rt`.
+It selects the native backend for your target and re-exports its API at the crate root alongside `jitastic::jit_gir` and `jitastic::jit_rt`.
 
-For a `wasm32` host, depend on `jit-gir`, `jit-rt` and the `wasm` backend directly as described under [WebAssembly](#webassembly).
+For `wasm32` hosts (see [WebAssembly](#webassembly)):
 
 ```toml
 [dependencies]
@@ -51,7 +49,7 @@ wasm = { git = "https://github.com/ioncodes/jitastic" }
 
 ### Compiling a single function
 
-This example adds `6 + 7`, stores the result in the guest state and prints it through a host function.
+The state struct must be `#[repr(C)]` so slot offsets stay stable. Host functions must be `extern "C"` and take `&mut State` as their first parameter.
 
 ```rust
 use std::mem::offset_of;
@@ -110,11 +108,9 @@ fn main() {
 }
 ```
 
-The state struct must be `#[repr(C)]` so that slot offsets stay stable. Host functions must be `extern "C"` and take `&mut State` as their first parameter.
-
 ### Running a guest program with a frontend
 
-For a real guest you implement `jit_gir::Frontend`, which the engine calls whenever it reaches code it has not compiled yet.
+Implement `jit_gir::Frontend` to decode and translate guest instructions on demand:
 
 ```rust
 impl Frontend for MyFrontend {
@@ -133,9 +129,9 @@ impl Frontend for MyFrontend {
 }
 ```
 
-`translate` emits the GIR for one instruction. `builder.jump(target)`, `builder.jump_if(condition, target)` and `builder.branch(condition, taken, fallthrough)` continue in another block while `builder.exit()` and `builder.exit_if(condition)` return to your code. If a block ends without a terminator, the engine calls `finish_block` with the next location.
+`builder.jump(target)`, `builder.jump_if(condition, target)` and `builder.branch(condition, taken, fallthrough)` continue in another block, while `builder.exit()` and `builder.exit_if(condition)` return to your code. If a block ends without a terminator, the engine calls `finish_block` with the next location.
 
-With the frontend in place, create the engine and run it.
+Create the engine and run it:
 
 ```rust
 use jitastic::jit_gir::MemoryRegion;
@@ -152,21 +148,21 @@ let mut cpu = Cpu::default();
 jit.run(&code, entry_point, &mut cpu)?;
 ```
 
-`run` keeps executing until a block exits. For self-modifying code the engine offers `precompile`, `invalidate` and `clear`, while `block_count` and `listing` let you inspect what it has compiled down to the GIR, MIR and machine code of each block. `examples/brainfuck` is a complete frontend that includes a `Fastmem` setup with fault handlers for Windows, Linux and macOS.
+For self-modifying code, the engine offers `precompile`, `invalidate` and `clear`, while `block_count` and `listing` let you inspect what it has compiled, down to the GIR, machine IR (MIR) and machine code of each block. `examples/brainfuck` is a complete frontend that includes a `Fastmem` setup with fault handlers for Windows, Linux and macOS.
 
 ### Configuration
 
-`Config` controls the engine. These are the fields you are most likely to touch:
+Key `Config` fields:
 
 - `access` selects the memory access mode and defaults to `Direct`.
-- `pinned` keeps slots in host registers across blocks, which pays off for a hot register such as a stack or tape pointer.
-- `optimizations` chooses which GIR passes run. `Optimizations::default()` enables the usual set and `Optimizations::NONE` disables all of them.
+- `pinned` keeps slots in host registers across blocks (useful for hot registers such as a stack or tape pointer).
+- `optimizations` chooses which GIR passes run (`Optimizations::default()` or `Optimizations::NONE`).
 - `linking` lets compiled blocks jump to each other directly instead of returning to the dispatcher.
 - `arena_capacity` and `max_block_instructions` limit the size of generated code.
 
 ### Cargo features
 
-`jitastic` has two optional features. `verify-ir` enables `jit_gir::verify` to check a function for malformed IR and `disasm` enables `jitastic::disassemble` and `jitastic::disassemble_at` for dumping generated code. The examples forward them as `verify-ir` and `dump` and run like this.
+`jitastic` has two optional features: `verify-ir` enables `jit_gir::verify` to validate IR, and `disasm` enables `jitastic::disassemble` and `jitastic::disassemble_at` to disassemble generated code. The examples forward them as `verify-ir` and `dump`:
 
 ```sh
 cargo run -p hello_world --features dump
@@ -178,24 +174,24 @@ cargo run -p brainfuck --release -- path/to/program.bf
 
 The `wasm` backend runs inside a `wasm32-unknown-unknown` module built with wasm-bindgen. It provides the `Jit` engine but not `Compiler`.
 
-A few things differ from the native backends:
+Differences from native backends:
 
-- The browser needs tail calls, SIMD and relaxed SIMD, all of which current Chromium-based browsers support.
+- Requires tail calls, SIMD and relaxed SIMD (supported in Chromium-based browsers).
 - Link the host module with `--growable-table` so the engine can add table slots, for example by emitting `cargo:rustc-link-arg-cdylib=--growable-table` from a build script.
 - Host functions and memory callbacks are called through the function table, so they keep their usual `extern "C"` signatures.
 - `Direct` and `Fastmem` support guest address spaces of up to 32 bits.
-- Browsers offer no fault handling, so `Fastmem` translates addresses through page tables instead. `Fastmem::page_table` covers loads and `Config::store_page_table` covers stores, falling back to the load table when it is unset. Each entry holds the host address of a guest page or `0` to send the access to your callbacks, which means clearing a page's store entry is how you catch writes to code. `Fastmem::direct` is not used.
+- Browsers offer no fault handling, so `Fastmem` translates addresses through page tables instead. `Fastmem::page_table` covers loads and `Config::store_page_table` covers stores, falling back to the load table when unset. Each entry holds the host address of a guest page or `0` to send the access to your callbacks, so clearing a page's store entry lets you catch writes to code. `Fastmem::direct` is not used.
 - `pinned`, `arena_capacity` and `fault_patch_threshold` are accepted but have no effect. `listing` returns the GIR and the block's module bytes, which the `disasm` feature prints as WebAssembly text.
 
 ## Using jitastic from C and C++
 
-The C and C++ bindings sit on top of the `jitastic-ffi` crate, which builds a static library called `jitastic.lib` with MSVC and `libjitastic.a` elsewhere. Its headers are regenerated from the Rust sources by cbindgen on every build and the generated copies are checked in under `bindings/c/include` and `bindings/cpp/include`. The CMake projects run cargo for you.
+The C and C++ bindings wrap the `jitastic-ffi` static library, with headers under `bindings/c/include` and `bindings/cpp/include` (regenerated via cbindgen on build). The CMake projects invoke cargo automatically.
 
 ### Requirements
 
 - CMake 3.24 or newer
 - A Rust toolchain with `cargo` on your `PATH`
-- A C17 compiler for the C bindings or a C++23 compiler with `std::expected` and `std::print` for the C++ bindings
+- A C17 compiler (C) or a C++23 compiler with `std::expected` and `std::print` (C++)
 
 ### Building the bundled examples
 
@@ -211,27 +207,12 @@ This builds `fibonacci_c`, `brainfuck_c`, `fibonacci_cpp` and `brainfuck_cpp`.
 
 ### Adding jitastic to your CMake project
 
-Pull the repository in as a subdirectory and link against `jitastic::c` or `jitastic::cpp`. The C++ project includes the C project on its own.
-
-```cmake
-cmake_minimum_required(VERSION 3.24)
-project(my_emulator LANGUAGES CXX)
-
-set(CMAKE_CXX_STANDARD 23)
-set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
-
-set(JITASTIC_CPP_EXAMPLES OFF CACHE BOOL "" FORCE)
-add_subdirectory(external/jitastic/bindings/cpp jitastic)
-
-add_executable(my_emulator src/main.cpp)
-target_link_libraries(my_emulator PRIVATE jitastic::cpp)
-```
-
-For a C project, use `bindings/c`, `JITASTIC_C_EXAMPLES` and `jitastic::c` instead. If you would rather not vendor the repository, `FetchContent` works too.
+Pull jitastic in with `FetchContent` and link against `jitastic::cpp` (which includes `jitastic::c` automatically):
 
 ```cmake
 include(FetchContent)
 
+set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
 set(JITASTIC_CPP_EXAMPLES OFF CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
@@ -245,9 +226,11 @@ FetchContent_MakeAvailable(jitastic)
 target_link_libraries(my_emulator PRIVATE jitastic::cpp)
 ```
 
+For C, use `bindings/c`, `JITASTIC_C_EXAMPLES` and `jitastic::c` instead.
+
 ### C
 
-Every object is an opaque handle with matching `_new` and `_free` functions. Functions that can fail return a `jit_status` and `jit_last_error()` describes the most recent failure.
+Every object is an opaque handle with matching `_new` and `_free` functions. Functions that can fail return a `jit_status`, and `jit_last_error()` describes the most recent failure.
 
 ```c
 #include <stddef.h>
@@ -307,9 +290,9 @@ int main(void) {
 }
 ```
 
-Passing `NULL` for a config or memory pointer selects the defaults. When you want to change something, start from `jit_config_default()` and build memory descriptions with `jit_memory_direct`, `jit_memory_callbacks` or `jit_memory_fastmem`. Strings returned by the `*_display` functions must be freed with `jit_string_free`.
+Passing `NULL` for a config or memory pointer selects the defaults. To customize them, start from `jit_config_default()` and build memory descriptions with `jit_memory_direct`, `jit_memory_callbacks` or `jit_memory_fastmem`. Strings returned by the `*_display` functions must be freed with `jit_string_free`.
 
-To run a guest program, fill in a `jit_frontend` with your callbacks and a `user` pointer and then create an engine.
+To run a guest program, fill in a `jit_frontend` with your callbacks and a `user` pointer, then create an engine:
 
 ```c
 const jit_frontend callbacks = {
@@ -332,11 +315,11 @@ check(jit_run(engine, &code, entry_point, &cpu), "run");
 jit_engine_free(engine);
 ```
 
-Decoded instructions travel as a `jit_instruction`, which is four `uint64_t` words you can fill however you like. `decode` reads guest code through `jit_code_read`. If your code does not live in one contiguous buffer, set the `read` callback of `jit_code_source` instead of `bytes`. `bindings/c/examples/brainfuck.c` shows a complete frontend.
+Decoded instructions travel as a `jit_instruction` (four user-defined `uint64_t` words). `decode` reads guest code through `jit_code_read`. If your code does not live in one contiguous buffer, set the `read` callback of `jit_code_source` instead of `bytes`. `bindings/c/examples/brainfuck.c` shows a complete frontend.
 
 ### C++
 
-The C++ wrapper lives in the `jitastic` namespace and manages every handle with RAII. Fallible calls return `jitastic::Result<T>`, an alias for `std::expected<T, jitastic::Error>`. Host functions are registered with their real signature so the parameter types can be deduced. They must take the state by reference and be `noexcept`.
+The C++ wrapper lives in the `jitastic` namespace, manages handles with RAII and returns `jitastic::Result<T>` (`std::expected<T, jitastic::Error>`) from fallible calls. Host functions deduce parameter types from their signature, and must take the state by reference and be `noexcept`.
 
 ```cpp
 #include <cstddef>
@@ -385,7 +368,7 @@ int main() {
 }
 ```
 
-A frontend is any class that satisfies the `jitastic::Frontend` concept by declaring `State` and `Decoded` types and providing `decode`, `next`, `ends_block`, `translate` and `finish_block`. `begin_block` and `write_location` are optional and picked up automatically when present. `Decoded` must be trivially copyable and at most 32 bytes because it travels through the C ABI as a `jit_instruction`.
+A frontend is any class satisfying `jitastic::Frontend`: declare `State` and `Decoded` types and provide `decode`, `next`, `ends_block`, `translate` and `finish_block` (`begin_block` and `write_location` are optional). `Decoded` must be trivially copyable and at most 32 bytes because it crosses the C ABI as a `jit_instruction`.
 
 ```cpp
 jit::Config config = jit::Config::defaults();
@@ -402,4 +385,4 @@ if (auto ran = engine->run(code, entry_point, cpu); !ran) {
 }
 ```
 
-`bindings/cpp/examples/brainfuck.cpp` is the full version of this example.
+`bindings/cpp/examples/brainfuck.cpp` shows a complete frontend.

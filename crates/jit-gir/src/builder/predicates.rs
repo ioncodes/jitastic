@@ -25,22 +25,13 @@ impl FunctionBuilder {
                     | Opcode::Shuffle
                     | Opcode::ExtractLane
             );
-        let key = (opcode, ty, args, imm);
-
-        if self.optimizations.common_subexpressions
-            && eligible
-            && let Some(&value) = self.expressions.get(&key)
-        {
-            return value;
-        }
-
-        let value = self.function.push(opcode, ty, args, imm);
 
         if self.optimizations.common_subexpressions && eligible {
-            self.expressions.insert(key, value);
+            let entry = self.expressions.entry((opcode, ty, args, imm));
+            return *entry.or_insert_with(|| self.function.push(opcode, ty, args, imm));
         }
 
-        value
+        self.function.push(opcode, ty, args, imm)
     }
 
     pub fn sign_extend_inreg(&mut self, value: Value, source_bits: u32) -> Value {

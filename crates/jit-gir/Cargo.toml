@@ -7,3 +7,4 @@ edition = "2024"
 verify-ir = []
 
 [dependencies]
+rustc-hash = "2.1"
