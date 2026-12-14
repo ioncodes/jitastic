@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io;
+use std::ops::Deref;
 
 use jit_gir::{Effects, Endian, Function, Guest, Optimizations};
 use jit_mir::{Allocation, MachineFunction, PhysicalRegister};
@@ -7,6 +8,7 @@ use jit_rt::{CodeArena, MemoryAccess, MemoryAccessCallbacks};
 
 use crate::fault::{SiteFault, SitePatch};
 use crate::link::{LinkEnvironment, LinkedCode, Registers};
+use crate::lower::LowerState;
 use crate::passes::FlagInstruction;
 use crate::{AssemblyError, FaultError, LowerError, PinnedField, Trampoline};
 
@@ -16,7 +18,7 @@ pub trait Backend: Sized + 'static {
     type Instruction: FlagInstruction + fmt::Display;
 
     /// The lowering pass from GIR to machine instructions.
-    type Lowerer;
+    type Lowerer: Deref<Target = LowerState<Self::Instruction>>;
 
     /// Code that linked blocks append to leave the dispatcher.
     type LinkStubs;

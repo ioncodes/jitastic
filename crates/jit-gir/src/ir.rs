@@ -791,7 +791,7 @@ impl Function {
                 return Simplified::Value(a);
             }
             (Opcode::Imul, Some(0)) => return Simplified::Const(0),
-            (Opcode::Imul, Some(1)) => return Simplified::Value(a),
+            (Opcode::Imul | Opcode::Udiv | Opcode::Sdiv, Some(1)) => return Simplified::Value(a),
             (Opcode::Band, Some(0)) => return Simplified::Value(b),
             (Opcode::Band, Some(mask)) if mask == ty.mask() => return Simplified::Value(a),
             (Opcode::Bor, Some(mask)) if mask == ty.mask() => return Simplified::Value(b),

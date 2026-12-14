@@ -42,6 +42,9 @@ extern "C" fn multiply_add_double<const SUBTRACT: bool>(left: u64, right: u64, a
 
 pub struct Lowerer {
     state: LowerState<Instruction>,
+    movbe: bool,
+    fma: bool,
+    lzcnt: bool,
 }
 
 impl Deref for Lowerer {
@@ -66,7 +69,19 @@ impl Lowerer {
         optimizations: Optimizations,
         pinned: Vec<PinnedField>,
     ) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let (movbe, fma, lzcnt) = (
+            std::is_x86_feature_detected!("movbe"),
+            std::is_x86_feature_detected!("fma"),
+            std::is_x86_feature_detected!("lzcnt"),
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        let (movbe, fma, lzcnt) = (false, false, false);
+
         Self {
+            movbe,
+            fma,
+            lzcnt,
             state: LowerState::new("x64", guest, access, memory_effects, optimizations, pinned),
         }
     }
@@ -287,7 +302,7 @@ impl Lowerer {
                         return Err(self.error(LowerErrorKind::TypeMismatch(instruction.opcode)));
                     }
 
-                    if !std::is_x86_feature_detected!("fma") {
+                    if !self.fma {
                         let integer = if instruction.ty == Type::F32 {
                             Type::I32
                         } else {
@@ -425,6 +440,16 @@ impl Lowerer {
 
                     let bits = self.bits(instruction.ty)?;
 
+                    let (a, b) = if instruction.opcode.is_commutative()
+                        && self.last_use[a.index()] > index
+                        && self.last_use[b.index()] == index
+                        && function.const_value(b).is_none()
+                    {
+                        (b, a)
+                    } else {
+                        (a, b)
+                    };
+
                     let right = if operation.is_shift()
                         && let Some(count) = function.const_value(b)
                     {
@@ -433,14 +458,110 @@ impl Lowerer {
                         self.source(function, b, bits)?
                     };
 
-                    Some(Instruction::Binary {
+                    let destination = result.expect("typed instructions have a result");
+                    let left = self.register(function, a)?;
+                    let output_flags = self.values[index].flags.map(FlagValue::Saved);
+                    let mut selected = Instruction::Binary {
                         operation,
                         bits,
-                        destination: result.expect("typed instructions have a result"),
-                        output_flags: self.values[index].flags.map(FlagValue::Saved),
-                        left: self.register(function, a)?,
+                        destination,
+                        output_flags,
+                        left,
                         right,
-                    })
+                    };
+
+                    if output_flags.is_none() {
+                        match (operation, right) {
+                            (BinaryOperation::And, Source::Immediate(mask @ (0xff | 0xffff)))
+                                if self.values[a.index()].result.is_none()
+                                    && self.function.instruction_comments.is_empty() =>
+                            {
+                                if let Some(&Instruction::ReadPinned {
+                                    destination: read,
+                                    field,
+                                }) = self.function.instructions.last()
+                                    && read == left
+                                {
+                                    self.function.instructions.pop();
+                                    selected = Instruction::ExtendPinned {
+                                        destination,
+                                        field,
+                                        bits: mask.count_ones(),
+                                    };
+                                }
+                            }
+                            (
+                                BinaryOperation::Add | BinaryOperation::Subtract,
+                                Source::Immediate(n),
+                            ) if self.last_use[a.index()] > index
+                                && self.values[a.index()].result.is_some()
+                                && (n != i32::MIN
+                                    || bits == 32
+                                    || matches!(operation, BinaryOperation::Add)) =>
+                            {
+                                let displacement = if matches!(operation, BinaryOperation::Subtract)
+                                {
+                                    n.wrapping_neg()
+                                } else {
+                                    n
+                                };
+
+                                selected = Instruction::Lea {
+                                    destination,
+                                    base: left,
+                                    index: None,
+                                    scale: 0,
+                                    displacement,
+                                    bits,
+                                };
+                            }
+                            (BinaryOperation::Multiply, Source::Immediate(n @ (3 | 5 | 9))) => {
+                                selected = Instruction::Lea {
+                                    destination,
+                                    base: left,
+                                    index: Some(left),
+                                    scale: (n - 1).trailing_zeros() as u8,
+                                    displacement: 0,
+                                    bits,
+                                };
+                            }
+                            (BinaryOperation::Add, Source::Register(addend))
+                                if a != b && self.optimizations.dead_code =>
+                            {
+                                if let Some(&Instruction::Binary {
+                                    operation: BinaryOperation::ShiftLeft,
+                                    destination: shifted,
+                                    left: source,
+                                    right: Source::Immediate(scale @ 1..=3),
+                                    output_flags: None,
+                                    ..
+                                }) = self.function.instructions.last()
+                                    && ((shifted == addend
+                                        && b.index() + 1 == index
+                                        && self.last_use[b.index()] == index)
+                                        || (shifted == left
+                                            && a.index() + 1 == index
+                                            && self.last_use[a.index()] == index))
+                                    && self.function.instruction_comments.is_empty()
+                                {
+                                    self.function.instructions.pop();
+                                    let base = if shifted == addend { left } else { addend };
+
+                                    selected = Instruction::Lea {
+                                        destination,
+                                        base,
+                                        index: Some(source),
+                                        scale: scale as u8,
+                                        displacement: 0,
+                                        bits,
+                                    };
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    Some(selected)
                 }
                 Opcode::Shuffle => {
                     if instruction.ty != Type::F32X4
@@ -555,7 +676,7 @@ impl Lowerer {
                         return Err(self.error(LowerErrorKind::IntegerOperand(instruction.opcode)));
                     }
 
-                    if !std::is_x86_feature_detected!("lzcnt") {
+                    if !self.lzcnt {
                         return Err(self.error(LowerErrorKind::MissingCpuFeature("lzcnt")));
                     }
 
@@ -580,6 +701,16 @@ impl Lowerer {
                         _ => unreachable!(),
                     };
                     let bits = self.bits(instruction.ty)?;
+
+                    let (a, b) = if instruction.opcode == Opcode::Iadc
+                        && self.last_use[a.index()] > index
+                        && self.last_use[b.index()] == index
+                        && function.const_value(b).is_none()
+                    {
+                        (b, a)
+                    } else {
+                        (a, b)
+                    };
 
                     Some(Instruction::Carry {
                         operation,
@@ -750,6 +881,20 @@ impl Lowerer {
                                 .callback(function, index, load, self.state.memory_effects);
 
                             None
+                        }
+                        (Opcode::Load, MemoryAccess::Direct) if swap && self.movbe => {
+                            Some(Instruction::LoadBigEndian {
+                                destination: result.expect("typed instructions have a result"),
+                                address,
+                                size,
+                            })
+                        }
+                        (Opcode::Store, MemoryAccess::Direct) if swap && self.movbe => {
+                            Some(Instruction::StoreBigEndian {
+                                value: self.register(function, b)?,
+                                address,
+                                size,
+                            })
                         }
                         (Opcode::Load, MemoryAccess::Direct | MemoryAccess::Fastmem) if swap => {
                             let loaded = self.new_register();

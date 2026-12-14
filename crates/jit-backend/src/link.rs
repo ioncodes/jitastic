@@ -25,20 +25,23 @@ pub type EntryPoint = unsafe extern "C" fn(*mut u8, *mut u8);
 pub struct Registers<B: Backend> {
     pub fields: Vec<PinnedField>,
     pub allocatable: Vec<PhysicalRegister>,
+    pub patch_memory: bool,
     stubs: Option<B::LinkStubs>,
 }
 
 impl<B: Backend> Registers<B> {
-    pub fn standalone(fields: Vec<PinnedField>) -> Self {
+    pub fn standalone(fields: Vec<PinnedField>, patch_memory: bool) -> Self {
         Self {
+            patch_memory,
             allocatable: unpinned(B::STANDALONE_REGISTERS, &fields),
             fields,
             stubs: None,
         }
     }
 
-    pub fn linked(fields: Vec<PinnedField>) -> Result<Self, AssemblyError> {
+    pub fn linked(fields: Vec<PinnedField>, patch_memory: bool) -> Result<Self, AssemblyError> {
         Ok(Self {
+            patch_memory,
             allocatable: unpinned(B::LINKED_REGISTERS, &fields),
             stubs: Some(B::link_stubs()?),
             fields,

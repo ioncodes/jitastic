@@ -63,6 +63,14 @@ pub(crate) fn caller_saved() -> RegisterSet {
 
 #[derive(Clone, Debug)]
 pub enum Instruction {
+    Lea {
+        destination: VirtualRegister,
+        base: VirtualRegister,
+        index: Option<VirtualRegister>,
+        scale: u8,
+        displacement: i32,
+        bits: u32,
+    },
     Divide {
         destination: VirtualRegister,
         dividend: VirtualRegister,
@@ -128,6 +136,11 @@ pub enum Instruction {
         bits: u32,
         offset: i32,
     },
+    ExtendPinned {
+        destination: VirtualRegister,
+        field: PinnedField,
+        bits: u32,
+    },
     ReadPinned {
         destination: VirtualRegister,
         field: PinnedField,
@@ -184,6 +197,16 @@ pub enum Instruction {
     StoreMemory {
         address: VirtualRegister,
         value: VirtualRegister,
+        size: u32,
+    },
+    LoadBigEndian {
+        destination: VirtualRegister,
+        address: VirtualRegister,
+        size: u32,
+    },
+    StoreBigEndian {
+        value: VirtualRegister,
+        address: VirtualRegister,
         size: u32,
     },
     LoadDirect {
@@ -314,6 +337,7 @@ impl FlagInstruction for Instruction {
                 | Self::ContextAddress { .. }
                 | Self::LoadContext { .. }
                 | Self::StoreContext { .. }
+                | Self::ExtendPinned { .. }
                 | Self::ReadPinned { .. }
                 | Self::WritePinned { .. }
                 | Self::FlushPinned { .. }
@@ -340,6 +364,20 @@ jit_backend::impl_lower_instruction!(Instruction);
 impl MachineInstruction for Instruction {
     fn operands(&self, mut visit: impl FnMut(Operand)) {
         match *self {
+            Self::Lea {
+                destination,
+                base,
+                index,
+                ..
+            } => {
+                visit(Operand::Use(base));
+
+                if let Some(index) = index {
+                    visit(Operand::Use(index));
+                }
+
+                visit(Operand::Definition(destination));
+            }
             Self::Divide {
                 destination,
                 dividend,
@@ -422,6 +460,7 @@ impl MachineInstruction for Instruction {
             Self::Constant { destination, .. }
             | Self::ContextAddress { destination }
             | Self::LoadContext { destination, .. }
+            | Self::ExtendPinned { destination, .. }
             | Self::ReadPinned { destination, .. } => visit(Operand::Definition(destination)),
             Self::StoreContext { source, .. } | Self::WritePinned { source, .. } => {
                 visit(Operand::Use(source))
@@ -534,7 +573,12 @@ impl MachineInstruction for Instruction {
                     physical: argument_register(3).unwrap(),
                 });
             }
-            Self::LoadDirect {
+            Self::LoadBigEndian {
+                destination,
+                address,
+                ..
+            }
+            | Self::LoadDirect {
                 destination,
                 address,
                 ..
@@ -547,7 +591,9 @@ impl MachineInstruction for Instruction {
                 visit(Operand::Use(address));
                 visit(Operand::Definition(destination));
             }
-            Self::StoreDirect { address, value, .. } | Self::StoreHost { address, value, .. } => {
+            Self::StoreBigEndian { address, value, .. }
+            | Self::StoreDirect { address, value, .. }
+            | Self::StoreHost { address, value, .. } => {
                 visit(Operand::Use(address));
                 visit(Operand::Use(value));
             }
@@ -657,6 +703,10 @@ impl MachineInstruction for Instruction {
         }
     }
 
+    fn needs_live_registers(&self) -> bool {
+        matches!(self, Self::CallIf { .. })
+    }
+
     fn clobbers(&self) -> RegisterSet {
         match self {
             Self::Call { .. } | Self::LoadMemory { .. } | Self::StoreMemory { .. } => {
@@ -688,6 +738,26 @@ fn register_name(register: PhysicalRegister) -> &'static str {
 impl fmt::Display for Instruction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Lea {
+                destination,
+                base,
+                index: None,
+                displacement,
+                bits,
+                ..
+            } => write!(f, "{destination} = lea{bits} [{base} + {displacement}]"),
+            Self::Lea {
+                destination,
+                base,
+                index: Some(index),
+                scale,
+                bits,
+                ..
+            } => write!(
+                f,
+                "{destination} = lea{bits} [{base} + {index} * {}]",
+                1 << scale
+            ),
             Self::Divide {
                 destination,
                 dividend,
@@ -765,6 +835,15 @@ impl fmt::Display for Instruction {
                 bits,
                 offset,
             } => write!(f, "store_context{bits} [context + 0x{offset:x}], {source}"),
+            Self::ExtendPinned {
+                destination,
+                field,
+                bits,
+            } => write!(
+                f,
+                "{destination} = extend_pinned{bits} {}",
+                register_name(field.register)
+            ),
             Self::ReadPinned { destination, field } => write!(
                 f,
                 "{destination} = read_pinned{} {}",
@@ -863,6 +942,19 @@ impl fmt::Display for Instruction {
                 register_name(argument_register(1).unwrap()),
                 register_name(argument_register(3).unwrap())
             ),
+            Self::LoadBigEndian {
+                destination,
+                address,
+                size,
+            } => write!(
+                f,
+                "{destination} = load_be [memory + {address}], size {size}"
+            ),
+            Self::StoreBigEndian {
+                address,
+                value,
+                size,
+            } => write!(f, "store_be [memory + {address}], {value}, size {size}"),
             Self::LoadDirect {
                 destination,
                 address,

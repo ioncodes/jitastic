@@ -38,6 +38,7 @@ pub struct LowerState<I> {
     pub values: Vec<Outputs>,
     pub live: Vec<bool>,
     pub last_use: Vec<usize>,
+    pub access_size: u32,
     pub current: usize,
     pub stores: Vec<StateStore>,
     pub store_condition: Option<Value>,
@@ -84,6 +85,7 @@ impl<I: LowerInstruction> LowerState<I> {
             values: Vec::new(),
             live: Vec::new(),
             last_use: Vec::new(),
+            access_size: 0,
             current: 0,
             stores: Vec::new(),
             store_condition: None,
@@ -109,21 +111,6 @@ impl<I: LowerInstruction> LowerState<I> {
         guest: &Guest,
         fused: impl Fn(usize) -> Option<[Option<Value>; 2]>,
     ) {
-        let operands = |index: usize| {
-            let (fused, plain) = match fused(index) {
-                Some(fused) => (fused, None),
-                None => (
-                    [None, None],
-                    Some(function.instructions[index].operands(function)),
-                ),
-            };
-
-            fused
-                .into_iter()
-                .flatten()
-                .chain(plain.into_iter().flatten())
-        };
-
         self.current = 0;
         self.stores.clear();
         self.store_condition = None;
@@ -149,88 +136,66 @@ impl<I: LowerInstruction> LowerState<I> {
         }
 
         self.materialized.fill(0);
+        self.access_size = 0;
 
-        for index in 0..function.instructions.len() {
-            let instruction = &function.instructions[index];
+        let pinned = !self.pinned.is_empty();
 
-            for operand in operands(index) {
-                self.last_use[operand.index()] = index;
+        for (index, instruction) in function.instructions.iter().enumerate().rev() {
+            if matches!(instruction.opcode, Opcode::Load | Opcode::Store) {
+                self.access_size = self.access_size.max(instruction.imm);
             }
 
-            match instruction.opcode {
-                Opcode::LoadHost | Opcode::StoreHost => {
-                    let (base, _) = host_address(function, instruction.args[0]);
-                    self.last_use[base.index()] = index;
+            if !self.live[index] {
+                if instruction.opcode.is_pure() {
+                    continue;
                 }
-                Opcode::GetState => {
-                    if let Some(pin) = self.pin_index(instruction.imm) {
-                        self.pinned_reads[pin].push(index);
-                    }
-                }
-                _ => {}
-            }
-        }
 
-        // Comparisons extend the last use of their operands and liveness
-        // flows from uses to definitions. Both walk backwards and touch
-        // separate state, so they share one walk.
-        let dead_code = self.optimizations.dead_code;
-
-        for index in (0..function.instructions.len()).rev() {
-            let instruction = &function.instructions[index];
-
-            if instruction.opcode == Opcode::Icmp {
-                let last = self.last_use[index];
-
-                for operand in instruction.operands(function) {
-                    let use_index = &mut self.last_use[operand.index()];
-                    *use_index = (*use_index).max(last);
-                }
-            }
-
-            if !dead_code {
-                continue;
-            }
-
-            if !instruction.opcode.is_pure() {
                 self.live[index] = true;
             }
 
-            if !self.live[index] {
-                continue;
+            if pinned
+                && instruction.opcode == Opcode::GetState
+                && let Some(pin) = self.pin_index(instruction.imm)
+            {
+                self.pinned_reads[pin].push(index);
             }
+
+            let last = if pinned && instruction.opcode == Opcode::Icmp {
+                self.last_use[index].max(index)
+            } else {
+                index
+            };
+
+            let mut mark = |operand: Value| {
+                let id = operand.index();
+                self.live[id] = true;
+                self.last_use[id] = self.last_use[id].max(last);
+
+                if matches!(operand, Value::Flags(_)) && self.values[id].flags.is_none() {
+                    self.values[id].flags = Some(self.new_register());
+                }
+            };
 
             if matches!(instruction.opcode, Opcode::LoadHost | Opcode::StoreHost) {
                 let (base, _) = host_address(function, instruction.args[0]);
-                self.live[base.index()] = true;
+                mark(base);
 
                 if instruction.opcode == Opcode::StoreHost {
-                    self.live[instruction.args[1].index()] = true;
+                    mark(instruction.args[1]);
                 }
-
-                continue;
-            }
-
-            for operand in operands(index) {
-                self.live[operand.index()] = true;
+            } else if let Some(inputs) = fused(index) {
+                for input in inputs.into_iter().flatten() {
+                    mark(input);
+                }
+            } else {
+                for operand in instruction.operands(function) {
+                    mark(operand);
+                }
             }
         }
 
-        for (index, instruction) in function.instructions.iter().enumerate() {
-            if !self.live[index] {
-                continue;
-            }
-
-            for operand in instruction.operands(function) {
-                let Value::Flags(_) = operand else {
-                    continue;
-                };
-
-                if self.values[operand.index()].flags.is_none() {
-                    let register = self.new_register();
-                    self.values[operand.index()].flags = Some(register);
-                }
-            }
+        for reads in &mut self.pinned_reads {
+            reads.reverse();
         }
     }
 
@@ -342,6 +307,10 @@ impl<I: LowerInstruction> LowerState<I> {
     }
 
     pub fn pinned_fields(&self, slots: SlotSet) -> Vec<PinnedField> {
+        if self.pinned.is_empty() {
+            return Vec::new();
+        }
+
         self.slot_pins
             .iter()
             .enumerate()

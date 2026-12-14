@@ -48,6 +48,12 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>) {
                 }
             }
             Instruction::Binary {
+                operation: BinaryOperation::Xor,
+                output_flags: None,
+                right: Source::Immediate(-1),
+                ..
+            }
+            | Instruction::Binary {
                 operation: BinaryOperation::And,
                 output_flags: None,
                 right: Source::Immediate(0xff | 0xffff),

@@ -28,8 +28,9 @@ pub struct FunctionBuilder {
     function: Function,
     cache: Vec<Option<Value>>,
     dirty: SlotSet,
-    masks: Vec<(Value, Value)>,
+    masks: Vec<Value>,
     cached: Option<CachedAccess>,
+    ram: Option<Box<[Option<CachedAccess>; 4]>>,
     assumed: SlotSet,
     transient: SlotSet,
     expressions: FxHashMap<(Opcode, Type, [Value; 3], u32), Value>,
@@ -58,6 +59,7 @@ impl FunctionBuilder {
             dirty: SlotSet::empty(),
             masks: Vec::new(),
             cached: None,
+            ram: None,
             assumed: SlotSet::empty(),
             transient: SlotSet::empty(),
             expressions: FxHashMap::default(),
@@ -73,7 +75,7 @@ impl FunctionBuilder {
         self.cache.fill(None);
         self.dirty.clear();
         self.masks.clear();
-        self.cached = None;
+        self.forget_accesses();
         self.assumed.clear();
         self.transient.clear();
         self.consts.clear();
@@ -163,17 +165,11 @@ impl FunctionBuilder {
 
     pub fn set_state(&mut self, slot: Slot, value: Value) {
         let layout = self.layout.slot(slot);
-        let (ty, narrow, bits, mask) = (
-            layout.ty,
-            layout.is_narrow(),
-            layout.size * 8,
-            layout.storage_mask(),
-        );
-
+        let ty = layout.ty;
         assert_eq!(ty, self.function.value_type(value), "slot type mismatch");
 
-        let value = if narrow && !self.fits(value, bits, FITS_DEPTH) {
-            let mask = self.iconst(ty, mask);
+        let value = if layout.is_narrow() && !self.fits(value, layout.size * 8, FITS_DEPTH) {
+            let mask = self.iconst(ty, layout.storage_mask());
             self.band(value, mask)
         } else {
             value
@@ -282,7 +278,7 @@ impl FunctionBuilder {
     pub fn synchronize_state(&mut self) {
         self.write_back(false);
         self.cache.fill(None);
-        self.cached = None;
+        self.forget_accesses();
         self.assumed.clear();
     }
 
@@ -501,6 +497,28 @@ impl FunctionBuilder {
         let left = *self.function.instruction(a);
 
         match opcode {
+            Opcode::Udiv | Opcode::Imul if right.is_power_of_two() => {
+                let shift = if opcode == Opcode::Udiv {
+                    Opcode::Lshr
+                } else {
+                    Opcode::Shl
+                };
+
+                let count = self.iconst(ty, u64::from(right.trailing_zeros()));
+
+                Some(self.binary(shift, a, count))
+            }
+            Opcode::Sdiv if right.is_power_of_two() && right < (1u64 << (ty.bits() - 1)) => {
+                let shift = right.trailing_zeros();
+                let sign_bit = self.iconst(ty, u64::from(ty.bits() - 1));
+                let high = self.iconst(ty, u64::from(ty.bits() - shift));
+                let count = self.iconst(ty, u64::from(shift));
+                let sign = self.ashr(a, sign_bit);
+                let bias = self.lshr(sign, high);
+                let adjusted = self.iadd(a, bias);
+
+                Some(self.ashr(adjusted, count))
+            }
             Opcode::Iadd | Opcode::Isub if self.optimizations.reassociate => {
                 if !matches!(left.opcode, Opcode::Iadd | Opcode::Isub) {
                     return None;
@@ -846,17 +864,49 @@ impl FunctionBuilder {
             return address;
         }
 
-        for &(source, masked) in &self.masks {
-            if source == address {
-                return masked;
-            }
+        if let Some(&masked) = self.masks.get(address.index())
+            && !masked.is_none()
+        {
+            return masked;
+        }
+
+        if self.fits(address, u32::from(memory.address_bits), FITS_DEPTH) {
+            return address;
         }
 
         let mask = self.iconst(ty, memory.address_mask());
         let masked = self.band(address, mask);
-        self.masks.push((address, masked));
+
+        if self.masks.len() <= address.index() {
+            self.masks.resize(address.index() + 1, Value::NONE);
+        }
+
+        self.masks[address.index()] = masked;
 
         masked
+    }
+
+    pub fn enable_ram_forwarding(&mut self) {
+        if self.optimizations.forward_stores && self.ram.is_none() {
+            self.ram = Some(Box::default());
+        }
+    }
+
+    fn forget_accesses(&mut self) {
+        self.cached = None;
+
+        if let Some(entries) = &mut self.ram {
+            entries.fill(None);
+        }
+    }
+
+    fn remember_access(&mut self, access: CachedAccess) {
+        if let Some(entries) = &mut self.ram {
+            entries.rotate_right(1);
+            entries[0] = Some(access);
+        }
+
+        self.cached = Some(access);
     }
 
     pub fn load(&mut self, ty: Type, size: u32, address: Value) -> Value {
@@ -869,11 +919,23 @@ impl FunctionBuilder {
 
         let address = self.mask_address(address);
 
-        if let Some(cached) = self.cached
-            && cached.address == address
-            && cached.size == size
-            && self.function.value_type(cached.value) == ty
-        {
+        let matches = |cached: &CachedAccess| {
+            cached.address == address
+                && cached.size == size
+                && self.function.value_type(cached.value) == ty
+        };
+        let cached = self.cached.filter(matches).or_else(|| {
+            let entries = self.ram.as_ref()?;
+            entries.iter().flatten().copied().find(matches)
+        });
+
+        if let Some(cached) = cached {
+            if size * 8 < ty.bits() && !self.fits(cached.value, size * 8, FITS_DEPTH) {
+                let mask = self.iconst(ty, (1u64 << (size * 8)) - 1);
+
+                return self.band(cached.value, mask);
+            }
+
             return cached.value;
         }
 
@@ -882,7 +944,7 @@ impl FunctionBuilder {
         let value = self.emit(Opcode::Load, ty, [address, Value::NONE, Value::NONE], size);
 
         if self.optimizations.forward_stores {
-            self.cached = Some(CachedAccess {
+            self.remember_access(CachedAccess {
                 address,
                 size,
                 value,
@@ -920,7 +982,27 @@ impl FunctionBuilder {
             _ => self.flush_memory(),
         }
 
-        self.cached = Some(CachedAccess {
+        if let Some(entries) = &mut self.ram {
+            let function = &self.function;
+            let constant = function.const_value(address);
+
+            for entry in entries.iter_mut() {
+                let Some(old) = entry else { continue };
+                let prior = function.const_value(old.address);
+
+                if let (Some(a), Some(b)) = (constant, prior)
+                    && (a.checked_add(u64::from(size)).is_some_and(|end| end <= b)
+                        || b.checked_add(u64::from(old.size))
+                            .is_some_and(|end| end <= a))
+                {
+                    continue;
+                }
+
+                *entry = None;
+            }
+        }
+
+        self.remember_access(CachedAccess {
             address,
             size,
             value,
@@ -936,7 +1018,7 @@ impl FunctionBuilder {
         );
         assert!(ty.is_valid_host_access(size), "invalid host load width");
         self.flush_memory();
-        self.cached = None;
+        self.forget_accesses();
         self.emit(
             Opcode::LoadHost,
             ty,
@@ -954,7 +1036,7 @@ impl FunctionBuilder {
         );
         assert!(ty.is_valid_host_access(size), "invalid host store width");
         self.flush_memory();
-        self.cached = None;
+        self.forget_accesses();
         self.emit(
             Opcode::StoreHost,
             Type::Void,
@@ -1027,7 +1109,7 @@ impl FunctionBuilder {
         };
 
         self.flush_memory();
-        self.cached = None;
+        self.forget_accesses();
         self.write_slots(self.dirty.intersection(effects.writes));
 
         match condition {

@@ -76,6 +76,7 @@ pub(super) fn run(function: &mut MachineFunction<Instruction>, uses: &mut [u32])
                     break;
                 }
                 Instruction::StoreDirect { .. }
+                | Instruction::StoreBigEndian { .. }
                 | Instruction::StoreMemory { .. }
                 | Instruction::LoadMemory { .. }
                 | Instruction::Call { .. }

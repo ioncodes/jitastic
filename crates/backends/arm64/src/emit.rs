@@ -12,8 +12,8 @@ use jit_backend::{
 };
 use jit_gir::{Condition, FlagCondition, FloatCondition, Opcode, Type};
 use jit_mir::{
-    Allocation, Edit, Emitter, Location, MachineFunction, PhysicalRegister, RegisterClass,
-    RegisterSet, SpillSlot,
+    Allocation, Emitter, Location, MachineFunction, PhysicalRegister, RegisterClass, RegisterSet,
+    SpillSlot,
 };
 use jit_rt::MemoryAccessCallbacks;
 
@@ -161,25 +161,12 @@ pub(crate) fn assemble(
         used.insert(field.register);
     }
 
-    for index in 0..allocation.instruction_count() {
-        for &register in allocation.registers(index) {
-            if !registers.allocatable.contains(&register) {
-                return Err(AssemblyError::ReservedRegister);
-            }
-
-            used.insert(register);
+    for register in allocation.used_registers().iter() {
+        if !registers.allocatable.contains(&register) {
+            return Err(AssemblyError::ReservedRegister);
         }
 
-        for &edit in allocation.edits(index) {
-            match edit {
-                Edit::Move { from, to } => {
-                    used.insert(from);
-                    used.insert(to);
-                }
-                Edit::Spill { from, .. } => used.insert(from),
-                Edit::Reload { to, .. } => used.insert(to),
-            }
-        }
+        used.insert(register);
     }
 
     let saved: Vec<u8> = if !linked {
@@ -1362,6 +1349,10 @@ impl Assembler<'_, '_> {
             memory,
             address.number(),
         );
+
+        if !self.registers.patch_memory {
+            return Ok(());
+        }
 
         self.patch_sites.push(PatchSite {
             offset,

@@ -8,7 +8,7 @@ use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
 use jit_gir::{
-    BlockBuilder, CodeDependency, Effects, Frontend, Function, Guest, GuestMem, Location, Opcode,
+    BlockBuilder, CodeDependency, Effects, Frontend, Function, Guest, GuestMem, Location,
     Optimizations, SlotLayout, SlotSet, Type,
 };
 use jit_mir::{Allocation, AllocationError, LocalAllocator, MachineFunction};
@@ -275,7 +275,6 @@ struct Pipeline<B: Backend> {
     lowerer: B::Lowerer,
     allocator: LocalAllocator,
     allocation: Allocation,
-    access_size: u32,
 }
 
 impl<B: Backend> Pipeline<B> {
@@ -287,16 +286,6 @@ impl<B: Backend> Pipeline<B> {
     ) -> Result<(), JitError> {
         #[cfg(feature = "verify-ir")]
         jit_gir::verify(function, guest).expect("invalid GIR");
-
-        let mut access_size = 0;
-
-        for instruction in &function.instructions {
-            if matches!(instruction.opcode, Opcode::Load | Opcode::Store) {
-                access_size = access_size.max(instruction.imm);
-            }
-        }
-
-        self.access_size = access_size;
 
         let machine = B::lower(&mut self.lowerer, function, guest)?;
         B::optimize(machine, self.optimizations);
@@ -479,6 +468,9 @@ impl<B: Backend, S> Compiler<B, S> {
             fields.push(PinnedField { slot, register });
         }
 
+        let patch_memory = matches!(config.access, MemoryAccess::Fastmem);
+        let registers = Registers::standalone(fields.clone(), patch_memory);
+
         Ok(Self {
             guest: guest.clone(),
             config,
@@ -489,13 +481,12 @@ impl<B: Backend, S> Compiler<B, S> {
                     config.access,
                     config.memory_effects,
                     config.optimizations,
-                    fields.clone(),
+                    fields,
                 ),
                 allocator: LocalAllocator::default(),
                 allocation: Allocation::default(),
-                access_size: 0,
             },
-            registers: Registers::standalone(fields),
+            registers,
             arena: Rc::new(CodeArena::new(config.arena_capacity)?),
             trampolines: HashMap::new(),
             _state: PhantomData,
@@ -555,7 +546,7 @@ impl<B: Backend, S> Compiler<B, S> {
 
     fn memory_requirement(&self) -> Requirement {
         match (
-            self.pipeline.access_size,
+            self.pipeline.lowerer.access_size,
             self.config.access,
             self.guest.memory,
         ) {
@@ -759,7 +750,10 @@ impl<'a, B: Backend, F: Frontend> Jit<'a, B, F> {
         state_size: usize,
     ) -> Result<Self, JitError> {
         let compiler = unsafe { Compiler::with_state_size(frontend.guest(), config, state_size)? };
-        let registers = Registers::linked(compiler.registers.fields.clone())?;
+        let registers = Registers::linked(
+            compiler.registers.fields.clone(),
+            compiler.registers.patch_memory,
+        )?;
         let (enter, exit) = create_trampoline(&compiler.arena, &registers)?;
 
         let mut optimizations = config.optimizations;
@@ -876,6 +870,16 @@ impl<'a, B: Backend, F: Frontend> Jit<'a, B, F> {
             % DISPATCH_SLOTS]
     }
 
+    fn cached_entry(&self, key: u64) -> LinkedEntry {
+        let dispatch = self.dispatch_entry(key);
+
+        if dispatch.tag.get() == key {
+            unsafe { (*dispatch.link.get()).entry.get() }
+        } else {
+            ptr::null()
+        }
+    }
+
     /// Runs from `at` until a block exits, compiling blocks from `code` as execution reaches them.
     pub fn run(
         &mut self,
@@ -919,12 +923,7 @@ impl<'a, B: Backend, F: Frontend> Jit<'a, B, F> {
             _ => (ptr::null_mut(), 0),
         };
         let key = at.key();
-        let dispatch = self.dispatch_entry(key);
-        let entry = if dispatch.tag.get() == key {
-            unsafe { (*dispatch.link.get()).entry.get() }
-        } else {
-            ptr::null()
-        };
+        let entry = self.cached_entry(key);
 
         if entry.is_null() {
             return Ok(Some(at));
@@ -1036,7 +1035,13 @@ impl<'a, B: Backend, F: Frontend> Jit<'a, B, F> {
             return Err(JitError::CacheUnavailable);
         }
 
-        self.miss(code, at.key())
+        let key = at.key();
+
+        if !self.cached_entry(key).is_null() {
+            return Ok(Compilation::default());
+        }
+
+        self.miss(code, key)
     }
 
     pub fn code(&self, at: F::Location) -> Option<&[u8]> {

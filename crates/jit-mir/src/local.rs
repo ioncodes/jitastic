@@ -58,15 +58,21 @@ pub struct Allocation {
     locations: Vec<Location>,
     edits: Vec<Edit>,
     spill_slots: Vec<RegisterClass>,
+    used: RegisterSet,
 }
 
 impl Allocation {
     pub fn clear(&mut self) {
+        self.used = RegisterSet::empty();
         self.instructions.clear();
         self.registers.clear();
         self.locations.clear();
         self.edits.clear();
         self.spill_slots.clear();
+    }
+
+    pub fn used_registers(&self) -> RegisterSet {
+        self.used
     }
 
     pub fn instruction_count(&self) -> usize {
@@ -137,7 +143,6 @@ struct Physical {
     register: PhysicalRegister,
     owner: Option<VirtualRegister>,
     input: Option<VirtualRegister>,
-    output: bool,
 }
 
 #[derive(Default)]
@@ -147,6 +152,11 @@ pub struct LocalAllocator {
     liveness: Vec<Liveness>,
     clobbering: Vec<(usize, RegisterSet)>,
     physicals: Vec<Physical>,
+    positions: [[u8; 32]; 2],
+    classes: [u64; 2],
+    occupied: u64,
+    inputs: u64,
+    outputs: u64,
     placements: Vec<Placement>,
     free_spills: [Vec<SpillSlot>; RegisterClass::ALL.len()],
     assignments: Vec<Option<usize>>,
@@ -193,13 +203,17 @@ impl LocalAllocator {
         }
 
         self.physicals.clear();
+        self.occupied = 0;
+        self.classes = [0; 2];
 
-        for &register in available {
+        for (position, &register) in available.iter().enumerate() {
+            let class = register.class().index();
+            self.classes[class] |= 1 << position;
+            self.positions[class][register.number() as usize] = position as u8;
             self.physicals.push(Physical {
                 register,
                 owner: None,
                 input: None,
-                output: false,
             });
         }
 
@@ -251,7 +265,15 @@ impl LocalAllocator {
                         )));
                     }
 
-                    self.liveness[register.index()].last_use = Some(index);
+                    let life = &mut self.liveness[register.index()];
+                    let definition = life.definition.unwrap();
+                    life.last_use = Some(index);
+
+                    for &(at, mask) in &self.clobbering {
+                        if at > definition {
+                            life.crossing |= mask;
+                        }
+                    }
                 } else {
                     seen_definition = true;
 
@@ -286,32 +308,23 @@ impl LocalAllocator {
             let clobbers = instruction.clobbers();
 
             if !clobbers.is_empty() {
-                self.clobbering.push((index, clobbers));
+                if let Some(entry) = self.clobbering.iter_mut().find(|entry| entry.1 == clobbers) {
+                    entry.0 = index;
+                } else {
+                    self.clobbering.push((index, clobbers));
+                }
             }
         }
 
-        for liveness in &mut self.liveness {
-            let (Some(definition), Some(last)) = (liveness.definition, liveness.last_use) else {
-                continue;
-            };
+        if !self.clobbering.is_empty() {
+            for range in self.ranges.iter().rev() {
+                for position in range.clone() {
+                    if let Operand::Reuse { register, input } = self.operands[position] {
+                        let source = self.operands[range.start + input].register();
+                        let crossing = self.liveness[register.index()].crossing;
 
-            let first = self
-                .clobbering
-                .partition_point(|&(index, _)| index <= definition);
-            let end = self.clobbering.partition_point(|&(index, _)| index < last);
-
-            for &(_, clobbers) in &self.clobbering[first..end] {
-                liveness.crossing |= clobbers;
-            }
-        }
-
-        for range in self.ranges.iter().rev() {
-            for position in range.clone() {
-                if let Operand::Reuse { register, input } = self.operands[position] {
-                    let source = self.operands[range.start + input].register();
-                    let crossing = self.liveness[register.index()].crossing;
-
-                    self.liveness[source.index()].crossing |= crossing;
+                        self.liveness[source.index()].crossing |= crossing;
+                    }
                 }
             }
         }
@@ -359,6 +372,7 @@ impl LocalAllocator {
             self.placements[register.index()].spill = Some(slot);
         }
 
+        self.occupied &= !(1 << position);
         self.physicals[position].owner = None;
         self.placements[register.index()].position = None;
 
@@ -367,9 +381,11 @@ impl LocalAllocator {
 
     fn install(&mut self, register: VirtualRegister, position: usize) {
         if let Some(previous) = self.placements[register.index()].position {
+            self.occupied &= !(1 << previous);
             self.physicals[previous].owner = None;
         }
 
+        self.occupied |= 1 << position;
         self.physicals[position].owner = Some(register);
         self.placements[register.index()].position = Some(position);
     }
@@ -383,7 +399,7 @@ impl LocalAllocator {
     ) -> Result<(), AllocationError> {
         self.evict(position, allocation)?;
         self.install(register, position);
-        self.physicals[position].output = true;
+        self.outputs |= 1 << position;
         self.assignments[offset] = Some(position);
 
         Ok(())
@@ -395,24 +411,40 @@ impl LocalAllocator {
         protect_inputs: bool,
         avoid: RegisterSet,
     ) -> Result<usize, AllocationError> {
+        let mut candidates = self.classes[class.index()] & !self.outputs;
+
+        if protect_inputs {
+            candidates &= !self.inputs;
+        }
+
+        let mut free = candidates & !self.occupied;
+
+        if free != 0 {
+            let first = free.trailing_zeros() as usize;
+
+            while free != 0 {
+                let position = free.trailing_zeros() as usize;
+
+                if !avoid.contains(self.physicals[position].register) {
+                    return Ok(position);
+                }
+
+                free &= free - 1;
+            }
+
+            return Ok(first);
+        }
+
         let mut best = None;
-        let mut best_key = (false, false, 0);
+        let mut best_key = (false, 0);
 
-        for (position, physical) in self.physicals.iter().enumerate() {
-            if physical.register.class() != class || physical.output {
-                continue;
-            }
-
-            if protect_inputs && physical.input.is_some() {
-                continue;
-            }
-
-            let (free, last_use) = match physical.owner {
-                None => (true, usize::MAX),
-                Some(register) => (false, self.liveness[register.index()].last_use.unwrap_or(0)),
-            };
-
-            let key = (free, !avoid.contains(physical.register), last_use);
+        while candidates != 0 {
+            let position = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            let physical = &self.physicals[position];
+            let owner = physical.owner.unwrap();
+            let last_use = self.liveness[owner.index()].last_use.unwrap_or(0);
+            let key = (!avoid.contains(physical.register), last_use);
 
             if best.is_none() || key > best_key {
                 best = Some(position);
@@ -434,9 +466,10 @@ impl LocalAllocator {
         keep: bool,
         allocation: &mut Allocation,
     ) -> Result<(), AllocationError> {
-        if self.physicals[position]
-            .input
-            .is_some_and(|input| input != register)
+        if self.inputs & (1 << position) != 0
+            && self.physicals[position]
+                .input
+                .is_some_and(|input| input != register)
         {
             return Err(self.error("fixed inputs require the same physical register"));
         }
@@ -445,6 +478,7 @@ impl LocalAllocator {
             self.evict(position, allocation)?;
 
             let to = self.physicals[position].register;
+            allocation.used.insert(to);
 
             match self.placements[register.index()].position {
                 Some(source) => allocation.edits.push(Edit::Move {
@@ -465,6 +499,7 @@ impl LocalAllocator {
             }
         }
 
+        self.inputs |= 1 << position;
         self.physicals[position].input = Some(register);
 
         Ok(())
@@ -474,6 +509,7 @@ impl LocalAllocator {
         let placement = &mut self.placements[register.index()];
 
         if let Some(position) = placement.position.take() {
+            self.occupied &= !(1 << position);
             self.physicals[position].owner = None;
         }
 
@@ -496,10 +532,8 @@ impl LocalAllocator {
             self.assignments.clear();
             self.assignments.resize(range.len(), None);
 
-            for physical in &mut self.physicals {
-                physical.input = None;
-                physical.output = false;
-            }
+            self.inputs = 0;
+            self.outputs = 0;
 
             let clobbers = instruction.clobbers();
 
@@ -507,11 +541,8 @@ impl LocalAllocator {
                 if let Operand::FixedUse { register, physical } =
                     self.operands[range.start + offset]
                 {
-                    let position = self
-                        .physicals
-                        .iter()
-                        .position(|candidate| candidate.register == physical)
-                        .unwrap();
+                    let position = self.positions[physical.class().index()]
+                        [physical.number() as usize] as usize;
 
                     let live_after = self.liveness[register.index()]
                         .last_use
@@ -541,14 +572,21 @@ impl LocalAllocator {
                 }
             }
 
-            for position in 0..self.physicals.len() {
-                if clobbers.contains(self.physicals[position].register)
-                    && let Some(register) = self.physicals[position].owner
-                    && self.liveness[register.index()]
-                        .last_use
-                        .is_some_and(|last| last > index)
-                {
-                    self.evict(position, allocation)?;
+            if !clobbers.is_empty() {
+                let mut active = self.occupied;
+
+                while active != 0 {
+                    let position = active.trailing_zeros() as usize;
+                    active &= active - 1;
+
+                    if clobbers.contains(self.physicals[position].register)
+                        && let Some(register) = self.physicals[position].owner
+                        && self.liveness[register.index()]
+                            .last_use
+                            .is_some_and(|last| last > index)
+                    {
+                        self.evict(position, allocation)?;
+                    }
                 }
             }
 
@@ -587,11 +625,8 @@ impl LocalAllocator {
                 if let Operand::FixedDefinition { register, physical } =
                     self.operands[range.start + offset]
                 {
-                    let position = self
-                        .physicals
-                        .iter()
-                        .position(|candidate| candidate.register == physical)
-                        .unwrap();
+                    let position = self.positions[physical.class().index()]
+                        [physical.number() as usize] as usize;
 
                     self.define(register, position, offset, allocation)?;
                 }
@@ -601,7 +636,7 @@ impl LocalAllocator {
                 if let Operand::Reuse { register, input } = self.operands[range.start + offset] {
                     let source = self.operands[range.start + input];
                     let assigned = self.assignments[input].unwrap();
-                    let occupied = self.physicals[assigned].output;
+                    let occupied = self.outputs & (1 << assigned) != 0;
                     let live = self.physicals[assigned].owner.is_some();
 
                     if occupied && source.fixed_register().is_some() {
@@ -623,6 +658,7 @@ impl LocalAllocator {
                         });
 
                         self.assignments[input] = Some(replacement);
+                        self.inputs |= 1 << replacement;
                         self.physicals[replacement].input = Some(source.register());
 
                         replacement
@@ -650,9 +686,9 @@ impl LocalAllocator {
 
             for (offset, position) in self.assignments.iter().enumerate() {
                 if !matches!(self.operands[range.start + offset], Operand::Anywhere(_)) {
-                    allocation
-                        .registers
-                        .push(self.physicals[position.unwrap()].register);
+                    let register = self.physicals[position.unwrap()].register;
+                    allocation.used.insert(register);
+                    allocation.registers.push(register);
                 }
             }
 

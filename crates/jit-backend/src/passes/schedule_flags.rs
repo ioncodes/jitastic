@@ -77,6 +77,10 @@ fn sink<I: FlagInstruction>(
         return None;
     }
 
+    if producer + 1 == consumer {
+        return Some(producer);
+    }
+
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
 

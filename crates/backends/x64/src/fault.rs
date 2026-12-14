@@ -2,16 +2,13 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use iced_x86::{Code, Encoder, Instruction};
 use jit_backend::fault::{SiteFault, SitePatch};
 use jit_backend::{FaultError, PatchError};
 use jit_rt::CodeArena;
 
 use crate::link::{MEMORY, STUB_SCRATCH};
 use crate::stub::{PATCH_BYTES, generate_stub};
-
-const CALL: u8 = 0xe8;
-const JUMP: u8 = 0xe9;
-const NOP: u8 = 0x90;
 
 struct StubRef {
     inline: Range<usize>,
@@ -36,7 +33,13 @@ pub(crate) fn patch_site(
     let length = site.continuation_offset - site.offset;
 
     let Some(page_table) = fault.page_table else {
-        patch_branch(arena, fault.address, length, CALL, fault.trampoline)?;
+        patch_branch(
+            arena,
+            fault.address,
+            length,
+            Code::Call_rel32_64,
+            fault.trampoline,
+        )?;
         return Ok(SitePatch::Call);
     };
 
@@ -62,7 +65,7 @@ pub(crate) fn patch_site(
                 Ok(code.bytes)
             })?;
 
-            patch_branch(arena, fault.address, length, JUMP, stub)?;
+            patch_branch(arena, fault.address, length, Code::Jmp_rel32_64, stub)?;
 
             Ok::<_, FaultError>(stub)
         })
@@ -99,7 +102,7 @@ pub(crate) fn patch_stub(
         arena,
         inline,
         stub.inline.len(),
-        CALL,
+        Code::Call_rel32_64,
         stub.trampoline,
     ))
 }
@@ -116,15 +119,24 @@ fn patch_branch(
     arena: &CodeArena,
     address: *const u8,
     length: usize,
-    opcode: u8,
+    code: Code,
     target: *const u8,
 ) -> Result<(), FaultError> {
-    let relative = target as i128 - (address as i128 + PATCH_BYTES as i128);
-    let relative =
-        i32::try_from(relative).map_err(|_| FaultError::Patch(PatchError::TrampolineOutOfRange))?;
-    let mut bytes = vec![NOP; length.max(PATCH_BYTES)];
-    bytes[0] = opcode;
-    bytes[1..PATCH_BYTES].copy_from_slice(&relative.to_le_bytes());
+    let failed = |_| FaultError::Patch(PatchError::StubFailed);
+    let mut encoder = Encoder::try_with_capacity(64, length.max(PATCH_BYTES)).map_err(failed)?;
+    let branch = Instruction::with_branch(code, target as u64).map_err(failed)?;
+    let start = address as u64;
+    let written = encoder
+        .encode(&branch, start)
+        .map_err(|_| FaultError::Patch(PatchError::TrampolineOutOfRange))?;
+
+    for offset in written..length {
+        encoder
+            .encode(&Instruction::with(Code::Nopd), start + offset as u64)
+            .map_err(failed)?;
+    }
+
+    let bytes = encoder.take_buffer();
 
     unsafe { arena.patch(address, &bytes) }.map_err(|_| FaultError::Patch(PatchError::WriteFailed))
 }
