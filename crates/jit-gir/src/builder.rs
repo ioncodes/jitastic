@@ -163,6 +163,13 @@ impl FunctionBuilder {
         value
     }
 
+    pub fn get_state_after_memory(&mut self, slot: Slot) -> Value {
+        self.flush(SlotSet::from_iter([slot]));
+        self.cache[slot.index()] = None;
+
+        self.get_state(slot)
+    }
+
     pub fn set_state(&mut self, slot: Slot, value: Value) {
         let layout = self.layout.slot(slot);
         let ty = layout.ty;
